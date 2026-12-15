@@ -1,0 +1,13 @@
+[package]
+name = "sheaf-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure CPU render-graph IR, rational timeline, parameter animation, validation, and .sheaf DSL"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

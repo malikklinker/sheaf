@@ -1,0 +1,34 @@
+scene 1280x720 @ 60fps, duration 261.390s
+
+# Chapter index (stepped u32 keyframes aligned to Piper neural narration)
+chapter = keyframes(0.000s: 0u, 36.145s: 1u, 71.525s: 2u, 107.508s: 3u, 142.656s: 4u, 180.253s: 5u, 219.731s: 6u)
+progress = keyframes(0.000s: 0.0, 0.800s: 0.0, 34.895s: 1.0, 36.145s: 0.0, 70.275s: 1.0, 71.525s: 0.0, 106.258s: 1.0, 107.508s: 0.0, 141.406s: 1.0, 142.656s: 0.0, 179.003s: 1.0, 180.253s: 0.0, 218.481s: 1.0, 219.731s: 0.0, 259.840s: 1.0)
+fade = keyframes(0.000s: 0.0, 1.250s: 1.0 ease smoothstep, 34.495s: 1.0, 34.945s: 0.0 ease smoothstep, 36.145s: 0.0 ease smoothstep, 36.595s: 1.0 ease smoothstep, 69.875s: 1.0, 70.325s: 0.0 ease smoothstep, 71.525s: 0.0 ease smoothstep, 71.975s: 1.0 ease smoothstep, 105.858s: 1.0, 106.308s: 0.0 ease smoothstep, 107.508s: 0.0 ease smoothstep, 107.958s: 1.0 ease smoothstep, 141.006s: 1.0, 141.456s: 0.0 ease smoothstep, 142.656s: 0.0 ease smoothstep, 143.106s: 1.0 ease smoothstep, 178.603s: 1.0, 179.053s: 0.0 ease smoothstep, 180.253s: 0.0 ease smoothstep, 180.703s: 1.0 ease smoothstep, 218.081s: 1.0, 218.531s: 0.0 ease smoothstep, 219.731s: 0.0 ease smoothstep, 220.181s: 1.0 ease smoothstep, 259.440s: 1.0, 259.890s: 0.0 ease smoothstep, 261.390s: 0.0)
+
+ch0_op = keyframes(0.000s: 0.0, 0.800s: 0.0, 1.250s: 1.0 ease smoothstep, 34.495s: 1.0, 34.945s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch1_op = keyframes(0.000s: 0.0, 36.145s: 0.0, 36.595s: 1.0 ease smoothstep, 69.875s: 1.0, 70.325s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch2_op = keyframes(0.000s: 0.0, 71.525s: 0.0, 71.975s: 1.0 ease smoothstep, 105.858s: 1.0, 106.308s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch3_op = keyframes(0.000s: 0.0, 107.508s: 0.0, 107.958s: 1.0 ease smoothstep, 141.006s: 1.0, 141.456s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch4_op = keyframes(0.000s: 0.0, 142.656s: 0.0, 143.106s: 1.0 ease smoothstep, 178.603s: 1.0, 179.053s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch5_op = keyframes(0.000s: 0.0, 180.253s: 0.0, 180.703s: 1.0 ease smoothstep, 218.081s: 1.0, 218.531s: 0.0 ease smoothstep, 261.390s: 0.0)
+ch6_op = keyframes(0.000s: 0.0, 219.731s: 0.0, 220.181s: 1.0 ease smoothstep, 259.440s: 1.0, 259.890s: 0.0 ease smoothstep, 261.390s: 0.0)
+
+field = shader("shaders/topology_visuals.wgsl", chapter: chapter, progress: progress, fade: fade)
+glow = shader("shaders/bloom.wgsl", src: field, threshold: 0.90, radius: 7.0, intensity: 0.75)
+
+ch0_title = text("1. From Homotopy to Holes", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch0_op)
+ch0_eq = text("π₁(X): loops up to continuous deformation", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch0_op)
+ch1_title = text("2. Why π₁ Gets Hard", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch1_op)
+ch1_eq = text("π₁(S¹ ∨ S¹) = ⟨a, b⟩   (ab ≠ ba)", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch1_op)
+ch2_title = text("3. Simplices, Chains, and χ", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch2_op)
+ch2_eq = text("C₂ → C₁ → C₀   |   χ = V − E + F", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch2_op)
+ch3_title = text("4. The Boundary Operator ∂", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch3_op)
+ch3_eq = text("∂₁ ∘ ∂₂ = 0   ⇒   im(∂₂) ⊆ ker(∂₁)", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch3_op)
+ch4_title = text("5. Homology: Cycles mod Boundaries", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch4_op)
+ch4_eq = text("Hₖ(X) = ker(∂ₖ) / im(∂ₖ₊₁)   |   χ = β₀ − β₁ + β₂", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch4_op)
+ch5_title = text("6. Cohomology: Measuring Cycles", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch5_op)
+ch5_eq = text("Hᵏ(X) = ker(δᵏ) / im(δᵏ⁻¹)   |   ⟨α, c⟩ = ∮ α", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch5_op)
+ch6_title = text("7. Cohomology's Superpower: The Cup Product", size: 38.0, pos: [0.045, 0.045], color: [0.92, 0.96, 1.0, 1.0], opacity: ch6_op)
+ch6_eq = text("α ∪ β ≠ 0 ∈ H²(T²)   |   T² vs S² ∨ S¹ ∨ S¹", size: 28.0, pos: [0.045, 0.895], color: [0.76, 0.90, 1.0, 1.0], opacity: ch6_op)
+
+out = composite(field, glow: add, ch0_title: over @ ch0_op, ch0_eq: over @ ch0_op, ch1_title: over @ ch1_op, ch1_eq: over @ ch1_op, ch2_title: over @ ch2_op, ch2_eq: over @ ch2_op, ch3_title: over @ ch3_op, ch3_eq: over @ ch3_op, ch4_title: over @ ch4_op, ch4_eq: over @ ch4_op, ch5_title: over @ ch5_op, ch5_eq: over @ ch5_op, ch6_title: over @ ch6_op, ch6_eq: over @ ch6_op)

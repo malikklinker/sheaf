@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sheaf-graph",
+    "crates/sheaf-engine",
+    "crates/sheaf-cli",
+    "crates/sheaf-studio",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.9"
+naga = { version = "30.0.1", features = ["wgsl-in"] }
+png = "0.18"
+pollster = "0.4"
+rune = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+
+sheaf-graph = { path = "crates/sheaf-graph" }
+sheaf-engine = { path = "crates/sheaf-engine" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "763cda3f5f615bd1d53e038bbbb07a0b1b2cf07e" }

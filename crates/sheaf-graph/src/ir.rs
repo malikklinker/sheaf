@@ -1,0 +1,195 @@
+//! Intermediate representation (IR) for pass-based Sheaf render graphs.
+
+use crate::{param::ParamExpr, time::FrameRate};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt};
+
+/// Stable identifier for a render-pass node in a [`Graph`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for NodeId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// 1-based source location in a `.sheaf` file for precise error diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.col)
+    }
+}
+
+/// Linear-space compositing blend modes executed in `Rgba16Float`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Over,
+    Add,
+    Multiply,
+    Screen,
+}
+
+impl BlendMode {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Over => 0,
+            Self::Add => 1,
+            Self::Multiply => 2,
+            Self::Screen => 3,
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "over" => Some(Self::Over),
+            "add" => Some(Self::Add),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BlendMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Over => "over",
+            Self::Add => "add",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+        };
+        f.write_str(name)
+    }
+}
+
+/// One layer stacked onto the base texture inside a [`NodeKind::Composite`] node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompositeLayer {
+    pub source: NodeId,
+    pub blend: BlendMode,
+    pub opacity: ParamExpr,
+}
+
+/// Coarse GPU pass operation represented by a node in the render graph.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NodeKind {
+    Shader {
+        path: String,
+        entry: Option<String>,
+        inputs: BTreeMap<String, NodeId>,
+        params: BTreeMap<String, ParamExpr>,
+    },
+    Composite {
+        base: NodeId,
+        layers: Vec<CompositeLayer>,
+    },
+    Text {
+        content: String,
+        size: ParamExpr,
+        pos: ParamExpr,
+        color: ParamExpr,
+        opacity: ParamExpr,
+    },
+    Overlay {
+        path: String,
+        pos: ParamExpr,
+        scale: ParamExpr,
+        opacity: ParamExpr,
+    },
+    Feedback {
+        source: NodeId,
+        init: Option<NodeId>,
+    },
+}
+
+/// A named render-pass node inside a [`Graph`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: NodeId,
+    pub kind: NodeKind,
+    pub span: Option<Span>,
+}
+
+/// Output dimensions, rational frame rate, and timeline duration of a scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: FrameRate,
+    pub duration: f64,
+}
+
+impl Default for SceneConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: FrameRate::default(),
+            duration: 6.0,
+        }
+    }
+}
+
+/// Complete declarative render-graph document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Graph {
+    pub scene: SceneConfig,
+    pub nodes: Vec<Node>,
+    pub output: NodeId,
+}
+
+impl Graph {
+    /// Looks up a node by its stable [`NodeId`].
+    pub fn node(&self, id: &NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|n| &n.id == id)
+    }
+
+    /// Returns intra-frame upstream [`NodeId`] dependencies referenced by `node`,
+    /// in deterministic order. Excludes [`NodeKind::Feedback::source`] because it is
+    /// a cross-frame back-edge (reads frame `t - 1`).
+    pub fn node_dependencies(node: &Node) -> Vec<&NodeId> {
+        match &node.kind {
+            NodeKind::Shader { inputs, .. } => inputs.values().collect(),
+            NodeKind::Composite { base, layers } => {
+                let mut deps = Vec::with_capacity(1 + layers.len());
+                deps.push(base);
+                for layer in layers {
+                    deps.push(&layer.source);
+                }
+                deps
+            }
+            NodeKind::Text { .. } | NodeKind::Overlay { .. } => Vec::new(),
+            NodeKind::Feedback { init, .. } => init.iter().collect(),
+        }
+    }
+
+    /// Returns all [`NodeId`]s referenced by `node`, including cross-frame
+    /// [`NodeKind::Feedback::source`] references, for existence validation.
+    pub fn all_referenced_nodes(node: &Node) -> Vec<&NodeId> {
+        let mut refs = Self::node_dependencies(node);
+        if let NodeKind::Feedback { source, .. } = &node.kind {
+            refs.push(source);
+        }
+        refs
+    }
+}

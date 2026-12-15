@@ -1,0 +1,18 @@
+[package]
+name = "sheaf-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pass-based wgpu render-graph executor, Naga WGSL reflection, and texture pooling"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+fontdue.workspace = true
+naga.workspace = true
+png.workspace = true
+pollster.workspace = true
+serde.workspace = true
+sheaf-graph.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "sheaf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI for inspecting and rendering Sheaf pass-based WGSL graphs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sheaf-engine.workspace = true
+sheaf-graph.workspace = true

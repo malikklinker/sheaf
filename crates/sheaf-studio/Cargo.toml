@@ -1,0 +1,17 @@
+[package]
+name = "sheaf-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rune visual compositor UI for Sheaf"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+rune = { workspace = true, default-features = true }
+serde.workspace = true
+serde_json.workspace = true
+sheaf-engine.workspace = true
+sheaf-graph.workspace = true
+wgpu.workspace = true

@@ -1,0 +1,885 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use sheaf_engine::{
+    Backend, CaptureSlot, ExportOptions, GpuOptions, ReflectedShader, RenderEngine,
+    VideoEncoderKind, create_headless, enumerate_adapters, export_mp4, read_rgba8, reflect_wgsl,
+    validate_shader_wires, validate_text_glyphs, write_png,
+};
+use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, dsl, validate};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+#[derive(Parser)]
+#[command(
+    name = "sheaf-cli",
+    about = "Headless inspection, validation, hot-watch, and rendering for Sheaf WGSL graphs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Vulkan,
+    Gl,
+    All,
+}
+
+impl From<BackendArg> for Backend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Vulkan => Backend::Vulkan,
+            BackendArg::Gl => Backend::Gl,
+            BackendArg::All => Backend::All,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EncoderArg {
+    Nvenc,
+    Libx264,
+}
+
+impl From<EncoderArg> for VideoEncoderKind {
+    fn from(value: EncoderArg) -> Self {
+        match value {
+            EncoderArg::Nvenc => VideoEncoderKind::Nvenc,
+            EncoderArg::Libx264 => VideoEncoderKind::Libx264,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TemplateArg {
+    Wave,
+    Feedback,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List available GPU / Vulkan adapters.
+    Adapters {
+        #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
+        backend: BackendArg,
+    },
+    /// Scaffold a new starter Sheaf scene and WGSL shader(s) in <dir>.
+    Init {
+        dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = TemplateArg::Wave)]
+        template: TemplateArg,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Format a .sheaf pipeline using canonical DSL formatting.
+    Fmt {
+        scene: PathBuf,
+        #[arg(long, conflicts_with = "check")]
+        write: bool,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate a .sheaf graph, WGSL shaders, texture wires, and text glyphs on CPU.
+    Validate {
+        scene: PathBuf,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Parse, compile, and reflect a .sheaf render graph (pure CPU, no GPU required).
+    Inspect {
+        scene: PathBuf,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a single frame from a .sheaf render graph to a PNG file.
+    RenderFrame {
+        scene: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        frame: u64,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
+        backend: BackendArg,
+        #[arg(long)]
+        allow_software: bool,
+    },
+    /// Render a half-open frame range [start, end) to numbered PNG files.
+    RenderRange {
+        scene: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        start: u64,
+        #[arg(long)]
+        end: Option<u64>,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
+        backend: BackendArg,
+        #[arg(long)]
+        allow_software: bool,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Watch a .sheaf file and its shaders/overlays, re-rendering on edits.
+    Watch {
+        scene: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        frame: u64,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
+        backend: BackendArg,
+        #[arg(long)]
+        allow_software: bool,
+    },
+    /// Stream rendered frames to FFmpeg (`h264_nvenc` or `libx264`) to produce an MP4 video.
+    Export {
+        scene: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        start: u64,
+        #[arg(long)]
+        end: Option<u64>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, value_enum, default_value_t = EncoderArg::Nvenc)]
+        encoder: EncoderArg,
+        #[arg(long, default_value_t = 18)]
+        quality: u8,
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        #[arg(long, default_value = "ffmpeg")]
+        ffmpeg: PathBuf,
+        #[arg(long)]
+        adapter: Option<String>,
+        #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
+        backend: BackendArg,
+        #[arg(long)]
+        allow_software: bool,
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct InspectShaderEntry {
+    id: NodeId,
+    path: String,
+    reflected: ReflectedShader,
+}
+
+#[derive(Serialize)]
+struct InspectOutput {
+    compiled: CompiledGraph,
+    shaders: Vec<InspectShaderEntry>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Adapters { backend } => cmd_adapters(backend.into()),
+        Command::Init {
+            dir,
+            template,
+            overwrite,
+        } => cmd_init(&dir, template, overwrite),
+        Command::Fmt {
+            scene,
+            write,
+            check,
+        } => cmd_fmt(&scene, write, check),
+        Command::Validate { scene, node } => cmd_validate(&scene, node.as_deref()),
+        Command::Inspect { scene, node, json } => cmd_inspect(&scene, node.as_deref(), json),
+        Command::RenderFrame {
+            scene,
+            frame,
+            output,
+            node,
+            adapter,
+            backend,
+            allow_software,
+        } => cmd_render_frame(
+            &scene,
+            frame,
+            &output,
+            node.as_deref(),
+            GpuOptions {
+                adapter,
+                backend: backend.into(),
+                allow_software,
+            },
+        ),
+        Command::RenderRange {
+            scene,
+            start,
+            end,
+            output_dir,
+            node,
+            adapter,
+            backend,
+            allow_software,
+            overwrite,
+        } => cmd_render_range(
+            &scene,
+            start,
+            end,
+            &output_dir,
+            node.as_deref(),
+            overwrite,
+            GpuOptions {
+                adapter,
+                backend: backend.into(),
+                allow_software,
+            },
+        ),
+        Command::Watch {
+            scene,
+            frame,
+            output,
+            node,
+            interval_ms,
+            adapter,
+            backend,
+            allow_software,
+        } => cmd_watch(
+            &scene,
+            frame,
+            &output,
+            node.as_deref(),
+            interval_ms,
+            GpuOptions {
+                adapter,
+                backend: backend.into(),
+                allow_software,
+            },
+        ),
+        Command::Export {
+            scene,
+            output,
+            start,
+            end,
+            node,
+            encoder,
+            quality,
+            audio,
+            ffmpeg,
+            adapter,
+            backend,
+            allow_software,
+            overwrite,
+        } => cmd_export(
+            &scene,
+            &output,
+            node.as_deref(),
+            ExportOptions {
+                start,
+                end,
+                encoder: encoder.into(),
+                overwrite,
+                crf_or_cq: quality,
+                audio,
+                ffmpeg,
+            },
+            GpuOptions {
+                adapter,
+                backend: backend.into(),
+                allow_software,
+            },
+        ),
+    }
+}
+
+fn cmd_adapters(backend: Backend) -> Result<()> {
+    let adapters = pollster::block_on(enumerate_adapters(&GpuOptions {
+        backend,
+        ..Default::default()
+    }));
+    if adapters.is_empty() {
+        println!("No {:?} adapters found.", backend);
+        return Ok(());
+    }
+    for a in adapters {
+        println!(
+            "[{}] {} ({}, {}, driver: {}, max_2d: {})",
+            a.index, a.name, a.backend, a.device_type, a.driver, a.max_texture_dimension_2d
+        );
+    }
+    Ok(())
+}
+
+fn cmd_init(dir: &Path, template: TemplateArg, overwrite: bool) -> Result<()> {
+    let scene_path = dir.join("scene.sheaf");
+    if scene_path.exists() && !overwrite {
+        bail!(
+            "{} already exists; pass --overwrite to replace",
+            scene_path.display()
+        );
+    }
+    let shaders_dir = dir.join("shaders");
+    std::fs::create_dir_all(&shaders_dir)
+        .with_context(|| format!("create {}", shaders_dir.display()))?;
+
+    match template {
+        TemplateArg::Wave => {
+            std::fs::write(shaders_dir.join("field.wgsl"), TEMPLATE_WAVE_WGSL)?;
+            std::fs::write(shaders_dir.join("bloom.wgsl"), TEMPLATE_BLOOM_WGSL)?;
+            std::fs::write(&scene_path, TEMPLATE_WAVE_SHEAF)?;
+        }
+        TemplateArg::Feedback => {
+            std::fs::write(shaders_dir.join("trails.wgsl"), TEMPLATE_FEEDBACK_WGSL)?;
+            std::fs::write(&scene_path, TEMPLATE_FEEDBACK_SHEAF)?;
+        }
+    }
+
+    println!("Initialized Sheaf project in {}", dir.display());
+    println!("  scene: {}", scene_path.display());
+    Ok(())
+}
+
+fn cmd_fmt(scene_path: &Path, write: bool, check: bool) -> Result<()> {
+    let src = std::fs::read_to_string(scene_path)
+        .with_context(|| format!("read scene {}", scene_path.display()))?;
+    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let formatted = dsl::format_graph(&graph);
+
+    if check {
+        if src != formatted {
+            bail!(
+                "{} is not canonically formatted; run `sheaf-cli fmt --write`",
+                scene_path.display()
+            );
+        }
+        return Ok(());
+    }
+    if write {
+        std::fs::write(scene_path, formatted)
+            .with_context(|| format!("write formatted {}", scene_path.display()))?;
+        println!("Formatted {}", scene_path.display());
+    } else {
+        print!("{formatted}");
+    }
+    Ok(())
+}
+
+fn validate_scene_cpu(
+    scene_path: &Path,
+    node: Option<&str>,
+) -> Result<(Graph, CompiledGraph, Vec<InspectShaderEntry>)> {
+    let src = std::fs::read_to_string(scene_path)
+        .with_context(|| format!("read scene {}", scene_path.display()))?;
+    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let target = node.map(NodeId::from);
+    let compiled = validate::compile(&graph, target.as_ref()).context("compile render graph")?;
+    let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut shaders = Vec::new();
+    for pass in &compiled.passes {
+        let gnode = &graph.nodes[pass.node_index];
+        match &gnode.kind {
+            NodeKind::Shader {
+                path,
+                entry,
+                inputs,
+                ..
+            } => {
+                let full_path = base_dir.join(path);
+                let wgsl_src = std::fs::read_to_string(&full_path)
+                    .with_context(|| format!("read WGSL {}", full_path.display()))?;
+                let reflected = reflect_wgsl(&wgsl_src, entry.as_deref())
+                    .with_context(|| format!("reflect `{}` ({})", gnode.id, full_path.display()))?;
+                validate_shader_wires(gnode.id.as_str(), inputs, &reflected)?;
+                shaders.push(InspectShaderEntry {
+                    id: gnode.id.clone(),
+                    path: path.clone(),
+                    reflected,
+                });
+            }
+            NodeKind::Text { content, .. } => {
+                validate_text_glyphs(content)
+                    .with_context(|| format!("validate text glyphs for node `{}`", gnode.id))?;
+            }
+            NodeKind::Overlay { path, .. } => {
+                let full_path = base_dir.join(path);
+                ensure!(
+                    full_path.is_file(),
+                    "overlay PNG `{}` for node `{}` does not exist",
+                    full_path.display(),
+                    gnode.id
+                );
+            }
+            NodeKind::Composite { .. } | NodeKind::Feedback { .. } => {}
+        }
+    }
+
+    Ok((graph, compiled, shaders))
+}
+
+fn cmd_validate(scene_path: &Path, node: Option<&str>) -> Result<()> {
+    let (_, compiled, shaders) = validate_scene_cpu(scene_path, node)?;
+    println!(
+        "OK: {} ({}x{} @ {}fps, {}s) — {} passes, {} reflected shader(s)",
+        scene_path.display(),
+        compiled.scene.width,
+        compiled.scene.height,
+        compiled.scene.fps,
+        compiled.scene.duration,
+        compiled.passes.len(),
+        shaders.len()
+    );
+    Ok(())
+}
+
+fn cmd_inspect(scene_path: &Path, node: Option<&str>, as_json: bool) -> Result<()> {
+    let (graph, compiled, shaders) = validate_scene_cpu(scene_path, node)?;
+
+    if as_json {
+        let payload = InspectOutput { compiled, shaders };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "Scene: {}x{} @ {}fps, duration {}s (target: `{}`)",
+        compiled.scene.width,
+        compiled.scene.height,
+        compiled.scene.fps,
+        compiled.scene.duration,
+        compiled.target
+    );
+    println!("\nPass Schedule ({} reachable):", compiled.passes.len());
+    for pass in &compiled.passes {
+        let gnode = &graph.nodes[pass.node_index];
+        let kind = match &gnode.kind {
+            NodeKind::Shader { path, .. } => format!("shader({path})"),
+            NodeKind::Composite { base, layers } => {
+                format!("composite(base={base}, layers={})", layers.len())
+            }
+            NodeKind::Text { content, .. } => {
+                let preview = content.replace('\n', " ");
+                format!("text(\"{preview}\")")
+            }
+            NodeKind::Overlay { path, .. } => format!("overlay({path})"),
+            NodeKind::Feedback { source, init } => match init {
+                Some(i) => format!("feedback({source}, init={i})"),
+                None => format!("feedback({source})"),
+            },
+        };
+        println!(
+            "  [{}] {:<12} {:<38} deps={:?} last_use_pass={}",
+            pass.pass_index, pass.id, kind, pass.depends_on, pass.last_use_pass
+        );
+    }
+
+    println!("\nReflected Shaders (Naga):");
+    for s in &shaders {
+        println!(
+            "  {} -> {} (vs={}, fs={})",
+            s.id,
+            s.path,
+            if s.reflected.has_vertex_entry {
+                s.reflected.vertex_entry.as_str()
+            } else {
+                "auto:vs_fullscreen"
+            },
+            s.reflected.fragment_entry
+        );
+        for tex in &s.reflected.textures {
+            println!(
+                "    texture  @group({}) @binding({}): {}",
+                tex.group, tex.binding, tex.name
+            );
+        }
+        for samp in &s.reflected.samplers {
+            println!(
+                "    sampler  @group({}) @binding({}): {} (auto-bound)",
+                samp.group, samp.binding, samp.name
+            );
+        }
+        if let Some(block) = &s.reflected.uniform_block {
+            println!(
+                "    uniforms @group({}) @binding({}): {} ({} bytes)",
+                block.group, block.binding, block.name, block.total_size
+            );
+            println!(
+                "      {:<14} {:<11} {:<8} {:<6} {:<16} range",
+                "field", "type", "offset", "size", "default"
+            );
+            for field in &block.fields {
+                let def = field
+                    .default
+                    .map_or_else(|| "-".to_string(), |v| v.to_string());
+                let rng = field
+                    .range
+                    .map_or_else(|| "-".to_string(), |(lo, hi)| format!("{lo}..{hi}"));
+                println!(
+                    "      {:<14} {:<11} {:<8} {:<6} {:<16} {}",
+                    field.name,
+                    field.ty.to_string(),
+                    field.offset,
+                    field.size,
+                    def,
+                    rng
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_render_frame(
+    scene_path: &Path,
+    frame: u64,
+    output: &Path,
+    node: Option<&str>,
+    gpu_options: GpuOptions,
+) -> Result<()> {
+    let src = std::fs::read_to_string(scene_path)
+        .with_context(|| format!("read scene {}", scene_path.display()))?;
+    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let total_frames = graph.scene.fps.frame_count(graph.scene.duration)?;
+    ensure!(
+        frame < total_frames,
+        "frame {frame} is outside scene frame range 0..{total_frames}"
+    );
+
+    let sample = graph.scene.fps.sample(frame);
+    let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let target = node.map(NodeId::from);
+
+    let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
+    let mut engine = RenderEngine::new(device, queue);
+    let result = engine.render_frame(&graph, base_dir, sample, target.as_ref())?;
+    let pixels = read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
+    write_png(output, result.size, &pixels)?;
+
+    println!(
+        "Rendered {}x{} frame {} ({:.3}s) on `{}` ({}) -> {}",
+        result.size[0],
+        result.size[1],
+        frame,
+        sample.seconds(),
+        adapter.name,
+        adapter.device_type,
+        output.display()
+    );
+    println!(
+        "Passes: {}, Pool: allocated={}, peak_live={}, reuses={}",
+        result.passes.len(),
+        result.pool_stats.allocated,
+        result.pool_stats.peak_live,
+        result.pool_stats.reuses
+    );
+    Ok(())
+}
+
+fn cmd_render_range(
+    scene_path: &Path,
+    start: u64,
+    end: Option<u64>,
+    output_dir: &Path,
+    node: Option<&str>,
+    overwrite: bool,
+    gpu_options: GpuOptions,
+) -> Result<()> {
+    let src = std::fs::read_to_string(scene_path)
+        .with_context(|| format!("read scene {}", scene_path.display()))?;
+    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let total_frames = graph.scene.fps.frame_count(graph.scene.duration)?;
+    let end = end.unwrap_or(total_frames).min(total_frames);
+    ensure!(
+        start < end,
+        "range [{start}, {end}) is empty or exceeds scene frames (0..{total_frames})"
+    );
+
+    if !overwrite {
+        for frame in start..end {
+            let p = output_dir.join(format!("frame-{frame:06}.png"));
+            ensure!(
+                !p.exists(),
+                "{} already exists; pass --overwrite to replace",
+                p.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("create {}", output_dir.display()))?;
+
+    let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let target = node.map(NodeId::from);
+    let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
+    let mut engine = RenderEngine::new(device, queue);
+    let mut slot = CaptureSlot::default();
+
+    for frame in start..end {
+        let sample = graph.scene.fps.sample(frame);
+        let result = engine.render_frame(&graph, base_dir, sample, target.as_ref())?;
+        let pixels =
+            slot.read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
+        let out_path = output_dir.join(format!("frame-{frame:06}.png"));
+        write_png(&out_path, result.size, &pixels)?;
+    }
+
+    println!(
+        "Rendered {} frame(s) [{start}, {end}) on `{}` ({}) -> {}",
+        end - start,
+        adapter.name,
+        adapter.device_type,
+        output_dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_watch(
+    scene_path: &Path,
+    frame: u64,
+    output: &Path,
+    node: Option<&str>,
+    interval_ms: u64,
+    gpu_options: GpuOptions,
+) -> Result<()> {
+    let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let target = node.map(NodeId::from);
+    let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
+    let mut engine = RenderEngine::new(device, queue);
+    let mut slot = CaptureSlot::default();
+
+    println!(
+        "Watching {} (frame {frame}, adapter `{}`) -> {}",
+        scene_path.display(),
+        adapter.name,
+        output.display()
+    );
+
+    let mut last_stamps: HashMap<PathBuf, (SystemTime, u64)> = HashMap::new();
+    let mut watched_paths = vec![scene_path.to_path_buf()];
+
+    loop {
+        let current = collect_stamps(&watched_paths);
+        if current != last_stamps {
+            last_stamps = current;
+            match try_watch_render(
+                &mut engine,
+                &mut slot,
+                scene_path,
+                base_dir,
+                frame,
+                output,
+                target.as_ref(),
+            ) {
+                Ok(new_paths) => {
+                    watched_paths = new_paths;
+                    last_stamps = collect_stamps(&watched_paths);
+                    println!("[ok] rendered frame {frame} -> {}", output.display());
+                }
+                Err(err) => {
+                    eprintln!("[error] keeping last valid output: {err:#}");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms.max(50)));
+    }
+}
+
+fn try_watch_render(
+    engine: &mut RenderEngine,
+    slot: &mut CaptureSlot,
+    scene_path: &Path,
+    base_dir: &Path,
+    frame: u64,
+    output: &Path,
+    target: Option<&NodeId>,
+) -> Result<Vec<PathBuf>> {
+    let src = std::fs::read_to_string(scene_path)?;
+    let graph = dsl::parse_str(&src)?;
+    let total = graph.scene.fps.frame_count(graph.scene.duration)?;
+    let clamped_frame = frame.min(total.saturating_sub(1));
+    let sample = graph.scene.fps.sample(clamped_frame);
+
+    let mut paths = vec![scene_path.to_path_buf()];
+    for node in &graph.nodes {
+        match &node.kind {
+            NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
+                paths.push(base_dir.join(path));
+            }
+            _ => {}
+        }
+    }
+
+    let result = engine.render_frame(&graph, base_dir, sample, target)?;
+    let pixels = slot.read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
+    write_png(output, result.size, &pixels)?;
+    Ok(paths)
+}
+
+fn collect_stamps(paths: &[PathBuf]) -> HashMap<PathBuf, (SystemTime, u64)> {
+    let mut map = HashMap::new();
+    for p in paths {
+        if let Ok(meta) = std::fs::metadata(p)
+            && let Ok(mtime) = meta.modified()
+        {
+            map.insert(p.clone(), (mtime, meta.len()));
+        }
+    }
+    map
+}
+
+fn cmd_export(
+    scene_path: &Path,
+    output: &Path,
+    node: Option<&str>,
+    export_options: ExportOptions,
+    gpu_options: GpuOptions,
+) -> Result<()> {
+    let src = std::fs::read_to_string(scene_path)
+        .with_context(|| format!("read scene {}", scene_path.display()))?;
+    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+    let target = node.map(NodeId::from);
+
+    let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
+    let mut engine = RenderEngine::new(device, queue);
+    let report = export_mp4(
+        &mut engine,
+        &graph,
+        base_dir,
+        output,
+        target.as_ref(),
+        &export_options,
+    )?;
+
+    println!(
+        "Exported {} frames ({}x{} @ {}fps) via {} on `{}` ({}) -> {}",
+        report.frames,
+        report.size[0],
+        report.size[1],
+        report.fps,
+        report.encoder,
+        adapter.name,
+        adapter.device_type,
+        output.display()
+    );
+    println!(
+        "Elapsed: {:.2}s ({:.1} fps)",
+        report.elapsed_secs, report.effective_fps
+    );
+    Ok(())
+}
+
+const TEMPLATE_WAVE_SHEAF: &str = r#"scene 1280x720 @ 60fps, duration 6s
+
+phase_shift = anim(0.0 -> 3.14159, 0s..6s, ease: smoothstep)
+
+field = shader("shaders/field.wgsl", freq: 14.0, shift: phase_shift)
+glow = shader("shaders/bloom.wgsl", src: field, threshold: 0.85, intensity: 0.9)
+title = text("f(x, y, t) = sin(k·r − ωt)", size: 40.0, pos: [0.05, 0.05], color: [0.95, 0.98, 1.0, 1.0], opacity: 1.0)
+out = composite(field, glow: add, title: over)
+"#;
+
+const TEMPLATE_WAVE_WGSL: &str = r#"struct Params {
+    time: f32,
+    resolution: vec2<f32>,
+    // @default(14.0)
+    // @range(2.0, 40.0)
+    freq: f32,
+    // @default(0.0)
+    // @range(0.0, 6.283)
+    shift: f32,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let aspect = params.resolution.x / max(params.resolution.y, 1.0);
+    let p = (uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0) * 2.0;
+    let r1 = length(p - vec2<f32>(-0.35, 0.0));
+    let r2 = length(p - vec2<f32>( 0.35, 0.0));
+    let w = sin(r1 * params.freq - params.time * 2.5) + sin(r2 * params.freq - params.time * 2.5 + params.shift);
+    let pos_col = vec3<f32>(0.22, 0.95, 1.75) * pow(max(w, 0.0), 1.5);
+    let neg_col = vec3<f32>(1.20, 0.24, 0.78) * pow(max(-w, 0.0), 1.5);
+    return vec4<f32>(vec3<f32>(0.012, 0.016, 0.032) + pos_col + neg_col, 1.0);
+}
+"#;
+
+const TEMPLATE_BLOOM_WGSL: &str = r#"struct BloomParams {
+    resolution: vec2<f32>,
+    // @default(0.85)
+    // @range(0.0, 2.0)
+    threshold: f32,
+    // @default(0.9)
+    // @range(0.0, 3.0)
+    intensity: f32,
+}
+
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> params: BloomParams;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = vec2<f32>(1.0) / max(params.resolution, vec2<f32>(1.0));
+    var sum = vec3<f32>(0.0);
+    for (var i = -2; i <= 2; i += 1) {
+        for (var j = -2; j <= 2; j += 1) {
+            let c = textureSampleLevel(src, samp, clamp(uv + vec2<f32>(f32(i), f32(j)) * texel * 3.0, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+            sum += c * max(lum - params.threshold, 0.0) / max(lum, 1e-4);
+        }
+    }
+    return vec4<f32>((sum / 25.0) * params.intensity, 1.0);
+}
+"#;
+
+const TEMPLATE_FEEDBACK_SHEAF: &str = r#"scene 1280x720 @ 60fps, duration 6s
+
+prev = feedback(state)
+state = shader("shaders/trails.wgsl", prev: prev, decay: 0.94, radius: 0.035)
+title = text("Feedback Trail Attractor", size: 38.0, pos: [0.05, 0.05], color: [0.95, 0.98, 1.0, 1.0], opacity: 1.0)
+out = composite(state, title: over)
+"#;
+
+const TEMPLATE_FEEDBACK_WGSL: &str = r#"struct Params {
+    time: f32,
+    resolution: vec2<f32>,
+    // @default(0.94)
+    // @range(0.5, 0.995)
+    decay: f32,
+    // @default(0.035)
+    // @range(0.005, 0.12)
+    radius: f32,
+}
+
+@group(0) @binding(0) var prev: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> params: Params;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let aspect = params.resolution.x / max(params.resolution.y, 1.0);
+    let old = textureSample(prev, samp, uv).rgb * params.decay;
+    let orbit = vec2<f32>(0.5 + 0.28 * cos(params.time * 2.1), 0.5 + 0.28 * sin(params.time * 3.1));
+    let d = length((uv - orbit) * vec2<f32>(aspect, 1.0));
+    let dot_glow = exp(-pow(d / params.radius, 2.0)) * vec3<f32>(0.35, 1.25, 1.95);
+    return vec4<f32>(old + dot_glow, 1.0);
+}
+"#;

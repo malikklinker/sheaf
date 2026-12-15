@@ -1,0 +1,14 @@
+scene 1280x720 @ 60fps, duration 6s
+
+separation = anim(0.15 -> 0.45, 0s..6s, ease: cubic_in_out)
+glow_strength = keyframes(
+    0s: 0.4,
+    3s: 1.3 ease smoothstep,
+    6s: 0.6 ease smoothstep,
+)
+title_alpha = anim(0.0 -> 1.0, 0.2s..1.2s, ease: smoothstep)
+
+field = shader("shaders/interference.wgsl", freq: 20.0, separation: separation, speed: 2.5)
+glow = shader("shaders/bloom.wgsl", src: field, threshold: 0.85, radius: 6.0, intensity: glow_strength)
+title = text("ψ(x, t) = Σ sin(k·rᵢ − ωt)", size: 44.0, pos: [0.05, 0.06], color: [0.95, 0.98, 1.0, 1.0], opacity: title_alpha)
+out = composite(field, glow: add, title: over)

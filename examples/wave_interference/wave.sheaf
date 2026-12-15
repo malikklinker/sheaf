@@ -1,0 +1,14 @@
+scene 1280x720 @ 60fps, duration 6s
+
+# Animated uniform signals (pure functions of exact frame time)
+separation = anim(0.15 -> 0.45, 0s..6s, ease: cubic_in_out)
+glow_strength = keyframes(
+    0s: 0.4,
+    3s: 1.3 ease smoothstep,
+    6s: 0.6 ease smoothstep,
+)
+
+# Coarse render-graph passes: each node runs your custom WGSL shader directly
+field = shader("shaders/interference.wgsl", freq: 20.0, separation: separation, speed: 2.5)
+glow = shader("shaders/bloom.wgsl", src: field, threshold: 0.85, radius: 6.0, intensity: glow_strength)
+out = composite(field, glow: add)
