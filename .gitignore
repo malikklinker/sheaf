@@ -1,6 +1,5 @@
 /target
 /out
-*.sheaf.layout
+*.layout
 __pycache__/
 *.pyc
-
