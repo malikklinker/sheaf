@@ -1700,7 +1700,7 @@ fn graph_editor_view(s: &StudioState) -> El {
             .key(format!("gnode-{}", node_id.0))
             .absolute(pos[0], pos[1])
             .size(GRAPH_CARD_W, GRAPH_CARD_H)
-            .px(8.0)
+            .px(7.0)
             .py(5.0)
             .gap(2.0)
             .radius(8.0)
@@ -1723,7 +1723,7 @@ fn graph_editor_view(s: &StudioState) -> El {
                             .gap(5.0)
                             .child(el().size(5.0, 5.0).radius(2.5).fill(dot_col))
                             .child(
-                                text(format_pass_subtitle(&node_id.0, 11))
+                                text(format_pass_subtitle(&node_id.0, 10))
                                     .font(TS_LABEL)
                                     .color(if is_selected { t.text } else { t.subtext }),
                             ),

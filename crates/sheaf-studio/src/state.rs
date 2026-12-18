@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_UNDO: usize = 64;
-pub const GRAPH_CARD_W: f32 = 140.0;
+pub const GRAPH_CARD_W: f32 = 128.0;
 pub const GRAPH_CARD_H: f32 = 44.0;
 
 fn default_preview_scale() -> f32 {
@@ -1430,14 +1430,36 @@ fn compute_auto_graph_layout(graph: &Graph) -> HashMap<NodeId, [f32; 2]> {
         }
     }
 
+    // Pull zero-dependency generator nodes (e.g., overlay equations/text) immediately
+    // upstream of their earliest consumer to avoid long cross-graph diagonal wires.
+    let mut min_consumer = vec![None::<usize>; n];
+    for node in &graph.nodes {
+        let Some(&dst_idx) = id_to_idx.get(&node.id) else {
+            continue;
+        };
+        for dep in Graph::node_dependencies(node) {
+            if let Some(&src_idx) = id_to_idx.get(dep) {
+                let c = cols[dst_idx];
+                min_consumer[src_idx] = Some(min_consumer[src_idx].map_or(c, |prev| prev.min(c)));
+            }
+        }
+    }
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if Graph::node_dependencies(node).is_empty()
+            && let Some(c) = min_consumer[i]
+        {
+            cols[i] = c.saturating_sub(1);
+        }
+    }
+
     let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, &col) in cols.iter().enumerate() {
         buckets.entry(col).or_default().push(i);
     }
 
-    const START_X: f32 = 22.0;
-    const COL_STEP: f32 = GRAPH_CARD_W + 38.0;
-    const ROW_STEP: f32 = GRAPH_CARD_H + 14.0;
+    const START_X: f32 = 18.0;
+    const COL_STEP: f32 = GRAPH_CARD_W + 26.0;
+    const ROW_STEP: f32 = GRAPH_CARD_H + 12.0;
     const CANVAS_H: f32 = 198.0;
 
     let mut row_y = vec![0.0_f32; n];
