@@ -3,10 +3,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use sheaf_engine::{
     Backend, CaptureSlot, ExportOptions, GpuOptions, ReflectedShader, RenderEngine,
-    VideoEncoderKind, create_headless, enumerate_adapters, export_mp4, read_rgba8, reflect_wgsl,
-    validate_shader_wires, validate_text_glyphs, write_png,
+    VideoEncoderKind, create_headless, enumerate_adapters, export_mp4, load_graph, read_rgba8,
+    reflect_wgsl, track_store_path, validate_shader_wires, validate_text_glyphs, write_png,
 };
-use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, dsl, validate};
+use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, TrackKind, dsl, validate};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -88,13 +88,26 @@ enum Command {
         #[arg(long)]
         node: Option<String>,
     },
-    /// Parse, compile, and reflect a .sheaf render graph (pure CPU, no GPU required).
+    /// Parse, compile, and reflect a render graph (.sheaf, .json, or .py) on CPU.
     Inspect {
         scene: PathBuf,
         #[arg(long)]
         node: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// List all animation tracks (F-curves and sampled LUTs) in a scene on CPU.
+    Signals {
+        scene: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sample a track across [0, duration] and print values + sparkline on CPU.
+    Sample {
+        scene: PathBuf,
+        track: String,
+        #[arg(long, default_value_t = 16)]
+        steps: usize,
     },
     /// Render a single frame from a .sheaf render graph to a PNG file.
     RenderFrame {
@@ -209,6 +222,12 @@ fn main() -> Result<()> {
         } => cmd_fmt(&scene, write, check),
         Command::Validate { scene, node } => cmd_validate(&scene, node.as_deref()),
         Command::Inspect { scene, node, json } => cmd_inspect(&scene, node.as_deref(), json),
+        Command::Signals { scene, json } => cmd_signals(&scene, json),
+        Command::Sample {
+            scene,
+            track,
+            steps,
+        } => cmd_sample(&scene, &track, steps),
         Command::RenderFrame {
             scene,
             frame,
@@ -384,9 +403,7 @@ fn validate_scene_cpu(
     scene_path: &Path,
     node: Option<&str>,
 ) -> Result<(Graph, CompiledGraph, Vec<InspectShaderEntry>)> {
-    let src = std::fs::read_to_string(scene_path)
-        .with_context(|| format!("read scene {}", scene_path.display()))?;
-    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let graph = load_graph(scene_path)?;
     let target = node.map(NodeId::from);
     let compiled = validate::compile(&graph, target.as_ref()).context("compile render graph")?;
     let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
@@ -426,7 +443,7 @@ fn validate_scene_cpu(
                     gnode.id
                 );
             }
-            NodeKind::Composite { .. } | NodeKind::Feedback { .. } => {}
+            NodeKind::Composite { .. } | NodeKind::Feedback { .. } | NodeKind::Switch { .. } => {}
         }
     }
 
@@ -482,6 +499,9 @@ fn cmd_inspect(scene_path: &Path, node: Option<&str>, as_json: bool) -> Result<(
                 Some(i) => format!("feedback({source}, init={i})"),
                 None => format!("feedback({source})"),
             },
+            NodeKind::Switch { cases, default, .. } => {
+                format!("switch(cases={}, default={default})", cases.len())
+            }
         };
         println!(
             "  [{}] {:<12} {:<38} deps={:?} last_use_pass={}",
@@ -546,6 +566,102 @@ fn cmd_inspect(scene_path: &Path, node: Option<&str>, as_json: bool) -> Result<(
     Ok(())
 }
 
+fn cmd_signals(scene_path: &Path, json_out: bool) -> Result<()> {
+    let graph = load_graph(scene_path)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&graph.tracks)?);
+        return Ok(());
+    }
+
+    println!(
+        "Scene `{}`: mode={:?}, tracks={}",
+        scene_path.display(),
+        graph.scene.mode,
+        graph.tracks.len()
+    );
+    if graph.tracks.is_empty() {
+        println!("  (no animation tracks)");
+        return Ok(());
+    }
+
+    for track in graph.tracks.values() {
+        let (lo, hi) = track.value_bounds(graph.scene.duration);
+        match &track.kind {
+            TrackKind::Curve(curve) => {
+                println!(
+                    "  {:<20} curve   keys={:<4} range={:.4}..{:.4}",
+                    track.id.0,
+                    curve.keys.len(),
+                    lo,
+                    hi
+                );
+            }
+            TrackKind::Sampled(sampled) => {
+                println!(
+                    "  {:<20} sampled len={:<4} fps={:.2}Hz range={:.4}..{:.4}",
+                    track.id.0,
+                    sampled.values.len(),
+                    sampled.fps,
+                    lo,
+                    hi
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_sample(scene_path: &Path, track_name: &str, steps: usize) -> Result<()> {
+    let graph = load_graph(scene_path)?;
+    let track = graph
+        .tracks
+        .values()
+        .find(|t| t.id.0 == track_name)
+        .with_context(|| format!("track `{track_name}` not found in {}", scene_path.display()))?;
+
+    let steps = steps.max(2);
+    let dur = graph.scene.duration;
+    let mut samples = Vec::with_capacity(steps);
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for i in 0..steps {
+        let t = dur * (i as f64 / (steps - 1) as f64);
+        let v = track.eval(t);
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        samples.push((t, v));
+    }
+
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let span = (hi - lo).max(1e-6);
+    let sparkline: String = samples
+        .iter()
+        .map(|(_, v)| {
+            let norm = ((*v - lo) / span).clamp(0.0, 1.0);
+            let idx = (norm * 7.0).round() as usize;
+            BARS[idx.min(7)]
+        })
+        .collect();
+
+    println!(
+        "Track `{}` ({}): {}  [{:.4}..{:.4}]",
+        track.id.0,
+        match &track.kind {
+            TrackKind::Curve(c) => format!("curve, {} keys", c.keys.len()),
+            TrackKind::Sampled(s) => format!("sampled, {} pts", s.values.len()),
+        },
+        sparkline,
+        lo,
+        hi
+    );
+    for (t, v) in &samples {
+        println!("  t={t:>7.3}s  val={v:>10.5}");
+    }
+    Ok(())
+}
+
 fn cmd_render_frame(
     scene_path: &Path,
     frame: u64,
@@ -553,9 +669,7 @@ fn cmd_render_frame(
     node: Option<&str>,
     gpu_options: GpuOptions,
 ) -> Result<()> {
-    let src = std::fs::read_to_string(scene_path)
-        .with_context(|| format!("read scene {}", scene_path.display()))?;
-    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let graph = load_graph(scene_path)?;
     let total_frames = graph.scene.fps.frame_count(graph.scene.duration)?;
     ensure!(
         frame < total_frames,
@@ -601,9 +715,7 @@ fn cmd_render_range(
     overwrite: bool,
     gpu_options: GpuOptions,
 ) -> Result<()> {
-    let src = std::fs::read_to_string(scene_path)
-        .with_context(|| format!("read scene {}", scene_path.display()))?;
-    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let graph = load_graph(scene_path)?;
     let total_frames = graph.scene.fps.frame_count(graph.scene.duration)?;
     let end = end.unwrap_or(total_frames).min(total_frames);
     ensure!(
@@ -709,13 +821,16 @@ fn try_watch_render(
     output: &Path,
     target: Option<&NodeId>,
 ) -> Result<Vec<PathBuf>> {
-    let src = std::fs::read_to_string(scene_path)?;
-    let graph = dsl::parse_str(&src)?;
+    let graph = load_graph(scene_path)?;
     let total = graph.scene.fps.frame_count(graph.scene.duration)?;
     let clamped_frame = frame.min(total.saturating_sub(1));
     let sample = graph.scene.fps.sample(clamped_frame);
 
     let mut paths = vec![scene_path.to_path_buf()];
+    let tracks_path = track_store_path(scene_path);
+    if tracks_path.exists() {
+        paths.push(tracks_path);
+    }
     for node in &graph.nodes {
         match &node.kind {
             NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
@@ -750,9 +865,7 @@ fn cmd_export(
     export_options: ExportOptions,
     gpu_options: GpuOptions,
 ) -> Result<()> {
-    let src = std::fs::read_to_string(scene_path)
-        .with_context(|| format!("read scene {}", scene_path.display()))?;
-    let graph = dsl::parse_str(&src).context("parse .sheaf DSL")?;
+    let graph = load_graph(scene_path)?;
     let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
     let target = node.map(NodeId::from);
 

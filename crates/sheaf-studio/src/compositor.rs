@@ -189,6 +189,13 @@ impl Compositor<StudioState> for SheafCompositor {
             let engine = self.engine.as_mut().expect("engine initialized");
             let blit = self.blit.as_ref().expect("blit initialized");
 
+            engine.clear_switch_overrides();
+            if state.graph.scene.mode == sheaf_graph::ExecutionMode::Stateful {
+                for (nid, ov) in &state.switch_overrides {
+                    engine.set_switch_override(nid.clone(), *ov);
+                }
+            }
+
             match engine.render_frame(
                 &state.graph,
                 &state.base_dir,

@@ -1,6 +1,8 @@
 //! Typed shader parameter values, easing functions, and time-varying expressions.
 
+use crate::curve::{FCurve, Track, TrackId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Supported scalar, vector, and color parameter types that map cleanly to WGSL uniforms.
@@ -188,10 +190,12 @@ pub enum ParamExpr {
         ease: Easing,
     },
     Keyframes(Vec<Keyframe>),
+    Curve(FCurve),
+    Track(TrackId),
 }
 
 impl ParamExpr {
-    /// Evaluates the parameter expression at `time_seconds`.
+    /// Evaluates the parameter expression at `time_seconds` (inline/constant expressions).
     pub fn eval(&self, time_seconds: f64) -> ParamValue {
         match self {
             Self::Const(v) => *v,
@@ -215,6 +219,30 @@ impl ParamExpr {
                 from.lerp(*to, ease.apply(raw_t))
             }
             Self::Keyframes(frames) => eval_keyframes(frames, time_seconds),
+            Self::Curve(curve) => ParamValue::Float(curve.eval(time_seconds)),
+            Self::Track(_) => ParamValue::Float(0.0),
+        }
+    }
+
+    /// Evaluates the parameter expression at `time_seconds`, resolving [`ParamExpr::Track`].
+    pub fn eval_with_tracks(
+        &self,
+        time_seconds: f64,
+        tracks: &BTreeMap<TrackId, Track>,
+    ) -> ParamValue {
+        match self {
+            Self::Track(id) => tracks.get(id).map_or(ParamValue::Float(0.0), |t| {
+                ParamValue::Float(t.eval(time_seconds))
+            }),
+            other => other.eval(time_seconds),
+        }
+    }
+
+    /// Returns the referenced [`TrackId`] if this parameter is driven by a named track.
+    pub fn track_id(&self) -> Option<&TrackId> {
+        match self {
+            Self::Track(id) => Some(id),
+            _ => None,
         }
     }
 }

@@ -9,7 +9,10 @@
 //! out = composite(field, glow: add @ 0.8)
 //! ```
 
-use crate::ir::{BlendMode, CompositeLayer, Graph, Node, NodeId, NodeKind, SceneConfig, Span};
+use crate::curve::{CurveKey, FCurve, HandleMode, Interp, Track, TrackId, TrackKind};
+use crate::ir::{
+    BlendMode, CompositeLayer, ExecutionMode, Graph, Node, NodeId, NodeKind, SceneConfig, Span,
+};
 use crate::param::{Easing, Keyframe, ParamExpr, ParamValue};
 use crate::time::FrameRate;
 use std::collections::{BTreeMap, HashMap};
@@ -360,6 +363,7 @@ fn is_ident_continue(b: u8) -> bool {
 struct Parser {
     tokens: Vec<Token>,
     idx: usize,
+    tracks: BTreeMap<TrackId, Track>,
     signals: HashMap<String, ParamExpr>,
     nodes: Vec<Node>,
     node_names: HashMap<String, ()>,
@@ -371,6 +375,7 @@ impl Parser {
         Self {
             tokens,
             idx: 0,
+            tracks: BTreeMap::new(),
             signals: HashMap::new(),
             nodes: Vec::new(),
             node_names: HashMap::new(),
@@ -490,6 +495,7 @@ impl Parser {
 
         Ok(Graph {
             scene,
+            tracks: self.tracks,
             nodes: self.nodes,
             output,
         })
@@ -512,11 +518,31 @@ impl Parser {
         self.expect_ident("duration")?;
         let duration = self.parse_seconds()?;
 
+        let mut mode = ExecutionMode::Timeline;
+        if matches!(self.cur().kind, TokenKind::Comma) {
+            self.bump();
+            self.expect_ident("mode")?;
+            let (m_name, m_span) = self.take_ident()?;
+            mode = match m_name.as_str() {
+                "timeline" => ExecutionMode::Timeline,
+                "stateful" => ExecutionMode::Stateful,
+                _ => {
+                    return Err(DslError::new(
+                        m_span,
+                        format!(
+                            "unknown execution mode `{m_name}`; expected `timeline` or `stateful`"
+                        ),
+                    ));
+                }
+            };
+        }
+
         Ok(SceneConfig {
             width,
             height,
             fps,
             duration,
+            mode,
         })
     }
 
@@ -596,6 +622,10 @@ impl Parser {
                 let expr = self.parse_keyframes()?;
                 self.register_signal(name, expr, span)?;
             }
+            "curve" => {
+                let curve = self.parse_curve()?;
+                self.register_track(name, TrackKind::Curve(curve), span)?;
+            }
             "shader" => {
                 let kind = self.parse_shader()?;
                 self.register_node(name, kind, span)?;
@@ -616,15 +646,46 @@ impl Parser {
                 let kind = self.parse_feedback()?;
                 self.register_node(name, kind, span)?;
             }
+            "switch" => {
+                let kind = self.parse_switch()?;
+                self.register_node(name, kind, span)?;
+            }
             other => {
                 return Err(DslError::new(
                     ctor_span,
                     format!(
-                        "unknown constructor `{other}`; expected `anim`, `keyframes`, `shader`, `composite`, `text`, `overlay`, or `feedback`"
+                        "unknown constructor `{other}`; expected `anim`, `keyframes`, `curve`, `shader`, `composite`, `text`, `overlay`, `feedback`, or `switch`"
                     ),
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn register_track(
+        &mut self,
+        name: String,
+        kind: TrackKind,
+        span: Span,
+    ) -> Result<(), DslError> {
+        let tid = TrackId(name.clone());
+        if self.signals.contains_key(&name)
+            || self.node_names.contains_key(&name)
+            || self.tracks.contains_key(&tid)
+        {
+            return Err(DslError::new(
+                span,
+                format!("duplicate identifier `{name}`"),
+            ));
+        }
+        self.tracks.insert(
+            tid.clone(),
+            Track {
+                id: tid.clone(),
+                kind,
+            },
+        );
+        self.signals.insert(name, ParamExpr::Track(tid));
         Ok(())
     }
 
@@ -634,13 +695,28 @@ impl Parser {
         expr: ParamExpr,
         span: Span,
     ) -> Result<(), DslError> {
-        if self.signals.contains_key(&name) || self.node_names.contains_key(&name) {
+        let tid = TrackId(name.clone());
+        if self.signals.contains_key(&name)
+            || self.node_names.contains_key(&name)
+            || self.tracks.contains_key(&tid)
+        {
             return Err(DslError::new(
                 span,
                 format!("duplicate identifier `{name}`"),
             ));
         }
-        self.signals.insert(name, expr);
+        if let Some(curve) = FCurve::from_param_expr(&expr) {
+            self.tracks.insert(
+                tid.clone(),
+                Track {
+                    id: tid.clone(),
+                    kind: TrackKind::Curve(curve),
+                },
+            );
+            self.signals.insert(name, ParamExpr::Track(tid));
+        } else {
+            self.signals.insert(name, expr);
+        }
         Ok(())
     }
 
@@ -722,6 +798,117 @@ impl Parser {
             }
         }
         Ok(ParamExpr::Keyframes(frames))
+    }
+
+    fn parse_curve(&mut self) -> Result<FCurve, DslError> {
+        self.expect_kind(TokenKind::LParen, "`(`")?;
+        let mut keys = Vec::new();
+        loop {
+            self.skip_newlines();
+            if matches!(self.cur().kind, TokenKind::RParen) {
+                self.bump();
+                break;
+            }
+            let time = self.parse_seconds()?;
+            self.expect_kind(TokenKind::Colon, "`:`")?;
+            let value = self.take_f64()? as f32;
+            let mut key = CurveKey::new(time, value);
+
+            if let TokenKind::Ident(mode_name) = &self.cur().kind {
+                let mode_name = mode_name.clone();
+                let mode_span = self.cur().span;
+                match mode_name.as_str() {
+                    "linear" => {
+                        self.bump();
+                        key.interp = Interp::Linear;
+                        key.handle_mode = HandleMode::Vector;
+                    }
+                    "hold" => {
+                        self.bump();
+                        key.interp = Interp::Hold;
+                        key.handle_mode = HandleMode::Vector;
+                    }
+                    "auto" | "vector" | "ease_in" | "ease_out" | "ease_in_out" => {
+                        self.bump();
+                        key.interp = Interp::Bezier;
+                        key.handle_mode = HandleMode::parse_name(&mode_name).unwrap_or_default();
+                    }
+                    "aligned" | "free" => {
+                        self.bump();
+                        key.interp = Interp::Bezier;
+                        key.handle_mode = if mode_name == "free" {
+                            HandleMode::Free
+                        } else {
+                            HandleMode::Aligned
+                        };
+                        if matches!(self.cur().kind, TokenKind::LParen) {
+                            self.parse_curve_handles(&mut key)?;
+                        }
+                    }
+                    _ => {
+                        return Err(DslError::new(
+                            mode_span,
+                            format!(
+                                "unknown curve key mode `{mode_name}`; expected `auto`, `linear`, `hold`, `vector`, `ease_in`, `ease_out`, `ease_in_out`, `aligned(...)`, or `free(...)`"
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            keys.push(key);
+            self.skip_newlines();
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.bump();
+            } else {
+                self.skip_newlines();
+                self.expect_kind(TokenKind::RParen, "`)` or `,`")?;
+                break;
+            }
+        }
+        Ok(FCurve::new(keys))
+    }
+
+    fn parse_curve_handles(&mut self, key: &mut CurveKey) -> Result<(), DslError> {
+        self.expect_kind(TokenKind::LParen, "`(`")?;
+        loop {
+            self.skip_newlines();
+            if matches!(self.cur().kind, TokenKind::RParen) {
+                self.bump();
+                break;
+            }
+            let (side, side_span) = self.take_ident()?;
+            self.expect_kind(TokenKind::Colon, "`:`")?;
+            let vec2_val = self.parse_handle_vec2()?;
+            match side.as_str() {
+                "in" => key.in_handle = vec2_val,
+                "out" => key.out_handle = vec2_val,
+                _ => {
+                    return Err(DslError::new(
+                        side_span,
+                        format!("expected `in` or `out` handle, found `{side}`"),
+                    ));
+                }
+            }
+            self.skip_newlines();
+            if matches!(self.cur().kind, TokenKind::Comma) {
+                self.bump();
+            } else {
+                self.skip_newlines();
+                self.expect_kind(TokenKind::RParen, "`)` or `,`")?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_handle_vec2(&mut self) -> Result<[f32; 2], DslError> {
+        self.expect_kind(TokenKind::LBracket, "`[`")?;
+        let dt = self.take_f64()? as f32;
+        self.expect_kind(TokenKind::Comma, "`,`")?;
+        let dv = self.take_f64()? as f32;
+        self.expect_kind(TokenKind::RBracket, "`]`")?;
+        Ok([dt, dv])
     }
 
     fn parse_shader(&mut self) -> Result<NodeKind, DslError> {
@@ -1033,6 +1220,78 @@ impl Parser {
         Ok(NodeKind::Feedback { source, init })
     }
 
+    fn parse_switch(&mut self) -> Result<NodeKind, DslError> {
+        self.expect_kind(TokenKind::LParen, "`(`")?;
+        self.skip_newlines();
+        let selector = self.parse_param_expr_value()?;
+        let mut cases = Vec::new();
+        let mut default_node: Option<NodeId> = None;
+
+        loop {
+            self.skip_newlines();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                    self.skip_newlines();
+                    if matches!(self.cur().kind, TokenKind::RParen) {
+                        self.bump();
+                        break;
+                    }
+                    if matches!(&self.cur().kind, TokenKind::Ident(s) if s == "default")
+                        && self.peek_kind(1) == Some(&TokenKind::Colon)
+                    {
+                        self.bump();
+                        self.bump();
+                        let (def_name, def_span) = self.take_ident()?;
+                        if !self.node_names.contains_key(&def_name) {
+                            return Err(DslError::new(
+                                def_span,
+                                format!("unknown switch default node `{def_name}`"),
+                            ));
+                        }
+                        default_node = Some(NodeId(def_name));
+                    } else {
+                        let (case_name, case_span) = self.take_ident()?;
+                        if !self.node_names.contains_key(&case_name) {
+                            return Err(DslError::new(
+                                case_span,
+                                format!("unknown switch case node `{case_name}`"),
+                            ));
+                        }
+                        cases.push(NodeId(case_name));
+                    }
+                }
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    return Err(DslError::new(
+                        self.cur().span,
+                        "expected `,` or `)` in switch(...) call",
+                    ));
+                }
+            }
+        }
+
+        let default = match (default_node, cases.first()) {
+            (Some(d), _) => d,
+            (None, Some(first)) => first.clone(),
+            (None, None) => {
+                return Err(DslError::new(
+                    self.cur().span,
+                    "switch(...) requires at least one case or `default:` branch",
+                ));
+            }
+        };
+
+        Ok(NodeKind::Switch {
+            selector,
+            cases,
+            default,
+        })
+    }
+
     fn parse_param_expr_value(&mut self) -> Result<ParamExpr, DslError> {
         if let TokenKind::Ident(ref ident) = self.cur().kind {
             let ident = ident.clone();
@@ -1044,6 +1303,10 @@ impl Parser {
             if ident == "keyframes" && self.peek_kind(1) == Some(&TokenKind::LParen) {
                 self.bump();
                 return self.parse_keyframes();
+            }
+            if ident == "curve" && self.peek_kind(1) == Some(&TokenKind::LParen) {
+                self.bump();
+                return Ok(ParamExpr::Curve(self.parse_curve()?));
             }
             if let Some(sig) = self.signals.get(&ident).cloned() {
                 self.bump();
@@ -1123,7 +1386,7 @@ pub fn parse_str(src: &str) -> Result<Graph, DslError> {
 /// Formats a [`Graph`] back into canonical `.sheaf` DSL text (supporting two-way UI/code sync).
 pub fn format_graph(graph: &Graph) -> String {
     let mut out = String::new();
-    let _ = writeln!(
+    let _ = write!(
         out,
         "scene {}x{} @ {}fps, duration {}s",
         graph.scene.width,
@@ -1131,7 +1394,30 @@ pub fn format_graph(graph: &Graph) -> String {
         graph.scene.fps,
         fmt_f64(graph.scene.duration)
     );
-    out.push('\n');
+    if graph.scene.mode != ExecutionMode::Timeline {
+        let _ = write!(out, ", mode {}", graph.scene.mode);
+    }
+    out.push_str("\n\n");
+
+    if !graph.tracks.is_empty() {
+        for track in graph.tracks.values() {
+            match &track.kind {
+                TrackKind::Curve(c) => {
+                    let _ = writeln!(out, "{} = {}", track.id, format_curve(c));
+                }
+                TrackKind::Sampled(s) => {
+                    let _ = writeln!(
+                        out,
+                        "# sampled track `{}` ({} samples @ {}fps)",
+                        track.id,
+                        s.values.len(),
+                        fmt_f64(s.fps)
+                    );
+                }
+            }
+        }
+        out.push('\n');
+    }
 
     for node in &graph.nodes {
         match &node.kind {
@@ -1204,15 +1490,63 @@ pub fn format_graph(graph: &Graph) -> String {
                 }
                 out.push_str(")\n");
             }
+            NodeKind::Switch {
+                selector,
+                cases,
+                default,
+            } => {
+                let _ = write!(out, "{} = switch({}", node.id, format_expr(selector));
+                for c in cases {
+                    let _ = write!(out, ", {c}");
+                }
+                if cases.first() != Some(default) || cases.is_empty() {
+                    let _ = write!(out, ", default: {default}");
+                }
+                out.push_str(")\n");
+            }
         }
     }
 
     out
 }
 
+fn format_curve(curve: &FCurve) -> String {
+    let parts: Vec<String> = curve
+        .keys
+        .iter()
+        .map(|k| {
+            let t = fmt_f64(k.time);
+            let v = ParamValue::Float(k.value);
+            match (k.interp, k.handle_mode) {
+                (Interp::Hold, _) => format!("{t}s: {v} hold"),
+                (Interp::Linear, _) => format!("{t}s: {v} linear"),
+                (Interp::Bezier, HandleMode::Auto) => format!("{t}s: {v} auto"),
+                (Interp::Bezier, HandleMode::Aligned) => format!(
+                    "{t}s: {v} aligned(in: [{}, {}], out: [{}, {}])",
+                    fmt_f64(f64::from(k.in_handle[0])),
+                    fmt_f64(f64::from(k.in_handle[1])),
+                    fmt_f64(f64::from(k.out_handle[0])),
+                    fmt_f64(f64::from(k.out_handle[1])),
+                ),
+                (Interp::Bezier, HandleMode::Free) => format!(
+                    "{t}s: {v} free(in: [{}, {}], out: [{}, {}])",
+                    fmt_f64(f64::from(k.in_handle[0])),
+                    fmt_f64(f64::from(k.in_handle[1])),
+                    fmt_f64(f64::from(k.out_handle[0])),
+                    fmt_f64(f64::from(k.out_handle[1])),
+                ),
+                (Interp::Bezier, mode) => format!("{t}s: {v} {mode}"),
+            }
+        })
+        .collect();
+    format!("curve({})", parts.join(", "))
+}
+
 fn format_expr(expr: &ParamExpr) -> String {
     match expr {
         ParamExpr::Const(v) => v.to_string(),
+        ParamExpr::Track(id) => id.0.clone(),
+        ParamExpr::Curve(c) => format_curve(c),
         ParamExpr::Anim {
             from,
             to,
@@ -1340,6 +1674,31 @@ out = composite(state, title: over, plate: over)
         let formatted = format_graph(&g1);
         let g2 = parse_str(&formatted).unwrap();
         assert_eq!(g1.nodes.len(), g2.nodes.len());
+        for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.kind, b.kind);
+        }
+    }
+
+    #[test]
+    fn parses_and_roundtrips_curve_switch_and_stateful_mode() {
+        let dsl = r#"
+scene 1280x720 @ 60fps, duration 6s, mode stateful
+
+amp = curve(0s: 0.0 auto, 3s: 1.0 aligned(in: [-0.8, 0.0], out: [0.8, 0.0]), 6s: 0.2 ease_out)
+branch = curve(0s: 0.0 hold, 3s: 1.0 hold)
+
+a = shader("a.wgsl", amp: amp)
+b = shader("b.wgsl", amp: amp)
+out = switch(branch, a, b, default: a)
+"#;
+        let g1 = parse_str(dsl).unwrap();
+        assert_eq!(g1.scene.mode, ExecutionMode::Stateful);
+        assert_eq!(g1.tracks.len(), 2);
+        let formatted = format_graph(&g1);
+        let g2 = parse_str(&formatted).unwrap();
+        assert_eq!(g1.scene, g2.scene);
+        assert_eq!(g1.tracks, g2.tracks);
         for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
             assert_eq!(a.id, b.id);
             assert_eq!(a.kind, b.kind);

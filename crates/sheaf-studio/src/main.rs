@@ -6,6 +6,7 @@
 
 mod compositor;
 mod state;
+mod theme;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -43,6 +44,12 @@ struct Args {
     /// Window or snapshot height in logical points.
     #[arg(long, default_value_t = 800)]
     height: u32,
+    /// Obsidian palette preset (`desktop`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
+    #[arg(long, default_value = "desktop")]
+    theme: String,
+    /// Bottom animation drawer (`collapsed`, `dopesheet`, `curve`).
+    #[arg(long)]
+    drawer: Option<String>,
 }
 
 fn on_poll(s: &mut StudioState, dt: f64, _: &mut Tx) -> bool {
@@ -68,6 +75,20 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
         Key::Home => {
             s.playing = false;
             s.set_frame(0);
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("z") && ev.mods.ctrl => {
+            if ev.mods.shift {
+                s.redo()
+            } else {
+                s.undo()
+            }
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("y") && ev.mods.ctrl => s.redo(),
+        Key::Delete | Key::Backspace => s.delete_selected_key(),
+        Key::Text(t) if t.eq_ignore_ascii_case("k") => s.add_key_at_playhead(),
+        Key::Tab => {
+            s.drawer_mode = s.drawer_mode.next();
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
@@ -144,8 +165,14 @@ fn render_headless_snap(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let state = StudioState::load(args.scene, args.frame, args.node.map(NodeId))
-        .context("load scene into sheaf-studio")?;
+    let state = StudioState::load(
+        args.scene,
+        args.frame,
+        args.node.map(NodeId),
+        Some(&args.theme),
+        args.drawer.as_deref(),
+    )
+    .context("load scene into sheaf-studio")?;
 
     if let Some(snap_path) = args.snap {
         return render_headless_snap(state, &snap_path, args.width, args.height);

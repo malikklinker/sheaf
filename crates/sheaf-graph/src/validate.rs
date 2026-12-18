@@ -1,6 +1,8 @@
 //! Graph validation, topological scheduling, dead-node pruning, and texture lifetime analysis.
 
+use crate::curve::TrackId;
 use crate::ir::{Graph, NodeId, NodeKind, SceneConfig};
+use crate::param::ParamExpr;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -14,6 +16,8 @@ pub enum GraphError {
     DuplicateNode(NodeId),
     #[error("node `{node}` references unknown upstream node `{dependency}`")]
     UnknownNode { node: NodeId, dependency: NodeId },
+    #[error("node `{node}` references unknown animation track `{track}`")]
+    UnknownTrack { node: NodeId, track: TrackId },
     #[error("unknown target node `{0}`")]
     UnknownTarget(NodeId),
     #[error("cycle detected in render graph: {}", format_cycle(.0))]
@@ -67,14 +71,24 @@ pub fn compile(graph: &Graph, target: Option<&NodeId>) -> Result<CompiledGraph, 
         }
     }
 
-    // Validate every wire across the whole graph (including cross-frame feedback sources)
-    // so broken dead branches are still caught early.
+    // Validate every wire and track reference across the whole graph
+    // so broken branches are caught early.
     for node in &graph.nodes {
         for dep in Graph::all_referenced_nodes(node) {
             if !index_by_id.contains_key(dep) {
                 return Err(GraphError::UnknownNode {
                     node: node.id.clone(),
                     dependency: dep.clone(),
+                });
+            }
+        }
+        for expr in node_param_exprs(&node.kind) {
+            if let Some(track_id) = expr.track_id()
+                && !graph.tracks.contains_key(track_id)
+            {
+                return Err(GraphError::UnknownTrack {
+                    node: node.id.clone(),
+                    track: track_id.clone(),
                 });
             }
         }
@@ -232,6 +246,28 @@ fn collect_post_order(
     out.push(node_idx);
 }
 
+fn node_param_exprs(kind: &NodeKind) -> Vec<&ParamExpr> {
+    match kind {
+        NodeKind::Shader { params, .. } => params.values().collect(),
+        NodeKind::Composite { layers, .. } => layers.iter().map(|l| &l.opacity).collect(),
+        NodeKind::Text {
+            size,
+            pos,
+            color,
+            opacity,
+            ..
+        } => vec![size, pos, color, opacity],
+        NodeKind::Overlay {
+            pos,
+            scale,
+            opacity,
+            ..
+        } => vec![pos, scale, opacity],
+        NodeKind::Feedback { .. } => Vec::new(),
+        NodeKind::Switch { selector, .. } => vec![selector],
+    }
+}
+
 fn format_cycle(chain: &[NodeId]) -> String {
     chain
         .iter()
@@ -267,6 +303,7 @@ mod tests {
     fn diamond_lifetimes_and_dead_node_pruning() {
         let graph = Graph {
             scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
             nodes: vec![
                 shader_node("unused", &[]),
                 shader_node("field", &[]),
@@ -306,6 +343,7 @@ mod tests {
     fn detects_cycles_and_reports_chain() {
         let graph = Graph {
             scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
             nodes: vec![
                 shader_node("a", &[("src", "b")]),
                 shader_node("b", &[("src", "a")]),
@@ -321,6 +359,7 @@ mod tests {
     fn cross_frame_feedback_loop_is_legal_and_latches_source() {
         let graph = Graph {
             scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
             nodes: vec![
                 Node {
                     id: NodeId::from("prev"),
@@ -349,5 +388,51 @@ mod tests {
         assert_eq!(compiled.feedback_sources, vec![(NodeId::from("prev"), 1)]);
         // `state` (pass 1) must stay alive through pass 2 (`end_pass`) so it can be latched.
         assert_eq!(compiled.passes[1].last_use_pass, 2);
+    }
+
+    #[test]
+    fn switch_schedules_branches_and_validates_unknown_tracks() {
+        let missing_track = Graph {
+            scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
+            nodes: vec![
+                shader_node("a", &[]),
+                shader_node("b", &[]),
+                Node {
+                    id: NodeId::from("sw"),
+                    kind: NodeKind::Switch {
+                        selector: ParamExpr::Track(TrackId::from("missing")),
+                        cases: vec![NodeId::from("a"), NodeId::from("b")],
+                        default: NodeId::from("a"),
+                    },
+                    span: None,
+                },
+            ],
+            output: NodeId::from("sw"),
+        };
+        let err = compile(&missing_track, None).unwrap_err();
+        assert!(matches!(err, GraphError::UnknownTrack { .. }));
+
+        let valid = Graph {
+            scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
+            nodes: vec![
+                shader_node("a", &[]),
+                shader_node("b", &[]),
+                Node {
+                    id: NodeId::from("sw"),
+                    kind: NodeKind::Switch {
+                        selector: ParamExpr::Const(ParamValue::Float(1.0)),
+                        cases: vec![NodeId::from("a"), NodeId::from("b")],
+                        default: NodeId::from("a"),
+                    },
+                    span: None,
+                },
+            ],
+            output: NodeId::from("sw"),
+        };
+        let compiled = compile(&valid, None).unwrap();
+        let ids: Vec<_> = compiled.passes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "sw"]);
     }
 }

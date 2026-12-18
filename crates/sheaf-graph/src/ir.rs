@@ -1,8 +1,33 @@
 //! Intermediate representation (IR) for pass-based Sheaf render graphs.
 
-use crate::{param::ParamExpr, time::FrameRate};
+use crate::{
+    curve::{Track, TrackId, TrackStore},
+    param::ParamExpr,
+    time::FrameRate,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
+
+/// Controls how conditional `Switch` nodes resolve branch selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionMode {
+    /// Pure function of timeline `Sample` time (deterministic random-access scrubbing).
+    #[default]
+    Timeline,
+    /// Opt-in live/stateful mode enabling runtime overrides & stateful switch triggers.
+    Stateful,
+}
+
+impl fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Timeline => "timeline",
+            Self::Stateful => "stateful",
+        };
+        f.write_str(s)
+    }
+}
 
 /// Stable identifier for a render-pass node in a [`Graph`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,6 +145,11 @@ pub enum NodeKind {
         source: NodeId,
         init: Option<NodeId>,
     },
+    Switch {
+        selector: ParamExpr,
+        cases: Vec<NodeId>,
+        default: NodeId,
+    },
 }
 
 /// A named render-pass node inside a [`Graph`].
@@ -130,13 +160,15 @@ pub struct Node {
     pub span: Option<Span>,
 }
 
-/// Output dimensions, rational frame rate, and timeline duration of a scene.
+/// Output dimensions, rational frame rate, execution mode, and timeline duration of a scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneConfig {
     pub width: u32,
     pub height: u32,
     pub fps: FrameRate,
     pub duration: f64,
+    #[serde(default)]
+    pub mode: ExecutionMode,
 }
 
 impl Default for SceneConfig {
@@ -146,6 +178,7 @@ impl Default for SceneConfig {
             height: 720,
             fps: FrameRate::default(),
             duration: 6.0,
+            mode: ExecutionMode::default(),
         }
     }
 }
@@ -154,11 +187,27 @@ impl Default for SceneConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
     pub scene: SceneConfig,
+    #[serde(default)]
+    pub tracks: BTreeMap<TrackId, Track>,
     pub nodes: Vec<Node>,
     pub output: NodeId,
 }
 
 impl Graph {
+    /// Merges GUI-edited or sidecar `.tracks.json` tracks into `self.tracks`.
+    pub fn apply_track_store(&mut self, store: &TrackStore) {
+        for (id, track) in &store.tracks {
+            self.tracks.insert(id.clone(), track.clone());
+        }
+    }
+
+    /// Extracts all current [`Track`]s into a [`TrackStore`] for sidecar serialization.
+    pub fn track_store(&self) -> TrackStore {
+        TrackStore {
+            tracks: self.tracks.clone(),
+        }
+    }
+
     /// Looks up a node by its stable [`NodeId`].
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
         self.nodes.iter().find(|n| &n.id == id)
@@ -180,6 +229,18 @@ impl Graph {
             }
             NodeKind::Text { .. } | NodeKind::Overlay { .. } => Vec::new(),
             NodeKind::Feedback { init, .. } => init.iter().collect(),
+            NodeKind::Switch { cases, default, .. } => {
+                let mut deps = Vec::with_capacity(cases.len() + 1);
+                for c in cases {
+                    if !deps.contains(&c) {
+                        deps.push(c);
+                    }
+                }
+                if !deps.contains(&default) {
+                    deps.push(default);
+                }
+                deps
+            }
         }
     }
 

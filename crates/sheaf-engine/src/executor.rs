@@ -8,7 +8,7 @@ use crate::reflect::pack_uniforms;
 use crate::text::{load_png_rgba, rasterize_text_rgba};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use sheaf_graph::{Graph, NodeId, NodeKind, ParamValue, Sample, validate};
+use sheaf_graph::{ExecutionMode, Graph, NodeId, NodeKind, ParamValue, Sample, validate};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -42,6 +42,12 @@ struct FeedbackState {
     texture: wgpu::Texture,
 }
 
+/// Runtime state overrides active only when [`ExecutionMode::Stateful`] is enabled.
+#[derive(Debug, Clone, Default)]
+pub struct StatefulContext {
+    pub switch_overrides: HashMap<NodeId, usize>,
+}
+
 /// Stateful render-graph executor that owns GPU caches and transient HDR render targets.
 pub struct RenderEngine {
     pub device: wgpu::Device,
@@ -53,6 +59,7 @@ pub struct RenderEngine {
     static_textures: HashMap<String, CachedStaticTexture>,
     feedback_textures: HashMap<NodeId, FeedbackState>,
     last_rendered_frame: Option<u64>,
+    stateful: StatefulContext,
 }
 
 impl RenderEngine {
@@ -79,7 +86,27 @@ impl RenderEngine {
             static_textures: HashMap::new(),
             feedback_textures: HashMap::new(),
             last_rendered_frame: None,
+            stateful: StatefulContext::default(),
         }
+    }
+
+    pub fn set_switch_override(&mut self, node: NodeId, case_idx: Option<usize>) {
+        match case_idx {
+            Some(idx) => {
+                self.stateful.switch_overrides.insert(node, idx);
+            }
+            None => {
+                self.stateful.switch_overrides.remove(&node);
+            }
+        }
+    }
+
+    pub fn clear_switch_overrides(&mut self) {
+        self.stateful.switch_overrides.clear();
+    }
+
+    pub fn stateful_context(&self) -> &StatefulContext {
+        &self.stateful
     }
 
     /// Clears all cross-frame feedback history buffers so the next frame starts fresh.
@@ -197,7 +224,12 @@ impl RenderEngine {
 
                     let evaluated: BTreeMap<String, ParamValue> = params
                         .iter()
-                        .map(|(k, expr)| (k.clone(), expr.eval(time_seconds)))
+                        .map(|(k, expr)| {
+                            (
+                                k.clone(),
+                                expr.eval_with_tracks(time_seconds, &graph.tracks),
+                            )
+                        })
                         .collect();
 
                     // Pack uniform bytes first so we don't hold immutable borrow of `self.cache`
@@ -317,7 +349,11 @@ impl RenderEngine {
                         let mut owned_intermediate: Option<PoolHandle> = None;
 
                         for (layer_idx, layer) in layers.iter().enumerate() {
-                            let opacity = layer.opacity.eval(time_seconds).as_f32().unwrap_or(1.0);
+                            let opacity = layer
+                                .opacity
+                                .eval_with_tracks(time_seconds, &graph.tracks)
+                                .as_f32()
+                                .unwrap_or(1.0);
                             if opacity <= 1e-4 {
                                 continue;
                             }
@@ -429,7 +465,10 @@ impl RenderEngine {
                     color,
                     opacity,
                 } => {
-                    let opacity_val = opacity.eval(time_seconds).as_f32().unwrap_or(1.0);
+                    let opacity_val = opacity
+                        .eval_with_tracks(time_seconds, &graph.tracks)
+                        .as_f32()
+                        .unwrap_or(1.0);
                     let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
                     if opacity_val <= 1e-4 {
                         clear_texture(
@@ -438,7 +477,10 @@ impl RenderEngine {
                             self.pool.view(target_handle),
                         );
                     } else {
-                        let font_size = font_size_expr.eval(time_seconds).as_f32().unwrap_or(48.0);
+                        let font_size = font_size_expr
+                            .eval_with_tracks(time_seconds, &graph.tracks)
+                            .as_f32()
+                            .unwrap_or(48.0);
                         let key = format!("text:{content}:{:08x}", font_size.to_bits());
                         if !self.static_textures.contains_key(&key) {
                             let (tex_size, rgba) = rasterize_text_rgba(content, font_size)?;
@@ -452,8 +494,14 @@ impl RenderEngine {
                             self.static_textures.insert(key.clone(), uploaded);
                         }
 
-                        let pos_val = eval_vec2(pos.eval(time_seconds), [0.05, 0.05]);
-                        let color_val = eval_vec4(color.eval(time_seconds), [1.0, 1.0, 1.0, 1.0]);
+                        let pos_val = eval_vec2(
+                            pos.eval_with_tracks(time_seconds, &graph.tracks),
+                            [0.05, 0.05],
+                        );
+                        let color_val = eval_vec4(
+                            color.eval_with_tracks(time_seconds, &graph.tracks),
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
                         let tex_entry = &self.static_textures[&key];
                         let rect = [
                             pos_val[0],
@@ -509,9 +557,18 @@ impl RenderEngine {
                         self.static_textures.insert(key.clone(), uploaded);
                     }
 
-                    let pos_val = eval_vec2(pos.eval(time_seconds), [0.0, 0.0]);
-                    let scale_val = scale.eval(time_seconds).as_f32().unwrap_or(1.0);
-                    let opacity_val = opacity.eval(time_seconds).as_f32().unwrap_or(1.0);
+                    let pos_val = eval_vec2(
+                        pos.eval_with_tracks(time_seconds, &graph.tracks),
+                        [0.0, 0.0],
+                    );
+                    let scale_val = scale
+                        .eval_with_tracks(time_seconds, &graph.tracks)
+                        .as_f32()
+                        .unwrap_or(1.0);
+                    let opacity_val = opacity
+                        .eval_with_tracks(time_seconds, &graph.tracks)
+                        .as_f32()
+                        .unwrap_or(1.0);
                     let tex_entry = &self.static_textures[&key];
                     let rect = [
                         pos_val[0],
@@ -591,6 +648,53 @@ impl RenderEngine {
                         kind: "feedback".to_string(),
                         last_use_pass: pass.last_use_pass,
                         textures_bound: 0,
+                        uniform_bytes: 0,
+                    });
+                    live_handles.insert(pass.pass_index, target_handle);
+                }
+                NodeKind::Switch {
+                    selector,
+                    cases,
+                    default,
+                } => {
+                    let branch_idx = if graph.scene.mode == ExecutionMode::Stateful
+                        && let Some(&over) = self.stateful.switch_overrides.get(&node.id)
+                    {
+                        Some(over)
+                    } else {
+                        match selector.eval_with_tracks(time_seconds, &graph.tracks) {
+                            ParamValue::Uint(v) => Some(v as usize),
+                            ParamValue::Int(v) if v >= 0 => Some(v as usize),
+                            ParamValue::Bool(b) => Some(usize::from(b)),
+                            ParamValue::Float(v) if v >= 0.0 => Some(v.round() as usize),
+                            _ => None,
+                        }
+                    };
+                    let chosen_id = branch_idx.and_then(|i| cases.get(i)).unwrap_or(default);
+                    let chosen_pass_idx = compiled
+                        .passes
+                        .iter()
+                        .find(|p| &p.id == chosen_id)
+                        .map(|p| p.pass_index)
+                        .context("switch branch missing in schedule")?;
+                    let src_handle = live_handles[&chosen_pass_idx];
+
+                    let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
+                    encoder.copy_texture_to_texture(
+                        self.pool.texture(src_handle).as_image_copy(),
+                        self.pool.texture(target_handle).as_image_copy(),
+                        wgpu::Extent3d {
+                            width: size[0],
+                            height: size[1],
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    reports.push(PassReport {
+                        pass_index: pass.pass_index,
+                        id: node.id.clone(),
+                        kind: "switch".to_string(),
+                        last_use_pass: pass.last_use_pass,
+                        textures_bound: 1,
                         uniform_bytes: 0,
                     });
                     live_handles.insert(pass.pass_index, target_handle);

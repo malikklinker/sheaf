@@ -1,17 +1,34 @@
-//! Declarative Rune UI for `sheaf-studio`: header bar, pass graph, live viewport,
-//! Naga-reflected parameter inspector, and interactive frame timeline.
+//! Obsidian-inspired native Rune UI for `sheaf-studio`:
+//! floating Dynamic Island chrome, borderless pass & track lists, OLED canvas,
+//! hairline-separated Naga inspector with non-destructive keyframing diamonds,
+//! collapsible Dopesheet, and interactive GPU `Shape` Blender F-Curve Graph Editor.
 
 use crate::compositor::VIEWPORT_SLOT;
-use crate::state::StudioState;
+use crate::state::{AnimDrawerMode, StudioState};
+use crate::theme::StudioTheme;
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, ScrollSpec, col, el, row, spacer, text};
-use sheaf_graph::NodeKind;
+use rune::{Color, Cx, Drag, El, LineCap, Phase, ScrollSpec, Shape, col, el, row, spacer, text};
+use sheaf_graph::{
+    ExecutionMode, HandleMode, Interp, NodeKind, ParamValue, Track, TrackId, TrackKind,
+};
 
-fn hex(code: &str) -> Color {
-    rune::hex(code).expect("valid hex color literal")
+const TS_WORDMARK: TextStyle = TextStyle::new(12.5, 600.0);
+const TS_SECTION: TextStyle = TextStyle::new(10.5, 600.0);
+const TS_ROW: TextStyle = TextStyle::new(12.5, 500.0);
+const TS_LABEL: TextStyle = TextStyle::new(12.0, 500.0);
+const TS_BTN: TextStyle = TextStyle::new(11.5, 500.0);
+const TS_MONO: TextStyle = TextStyle::new(11.5, 500.0).mono();
+const TS_MICRO: TextStyle = TextStyle::new(10.5, 400.0).mono();
+
+const CURVE_VB_W: f32 = 840.0;
+const CURVE_VB_H: f32 = 172.0;
+
+fn accent_fg(t: &StudioTheme) -> Color {
+    let lum = 0.2126 * t.accent.r + 0.7152 * t.accent.g + 0.0722 * t.accent.b;
+    if lum > 0.36 { t.bg } else { Color::WHITE }
 }
 
-/// Replaces math glyphs missing from the UI monospace font and caps card subtitle width.
+/// Replaces math glyphs absent from typical UI monospace faces and caps subtitle width.
 fn format_pass_subtitle(raw: &str, max_chars: usize) -> String {
     let cleaned = raw
         .replace('∨', "v")
@@ -25,49 +42,41 @@ fn format_pass_subtitle(raw: &str, max_chars: usize) -> String {
         .replace('⟹', "=>")
         .replace('≠', "!=")
         .replace('∈', "in");
-    let count = cleaned.chars().count();
-    if count <= max_chars {
+    if cleaned.chars().count() <= max_chars {
         cleaned
     } else {
-        let keep = max_chars.saturating_sub(1);
-        let mut out: String = cleaned.chars().take(keep).collect();
+        let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
     }
 }
 
-const BG_WINDOW: &str = "#090d16";
-const BG_PANEL: &str = "#101726";
-const BG_CARD: &str = "#162033";
-const BG_CARD_ACTIVE: &str = "#1d2c46";
-const BG_VIEWPORT: &str = "#05080f";
-const BORDER_SUBTLE: &str = "#23324d";
-const ACCENT_CYAN: &str = "#38bdf8";
-const ACCENT_MAGENTA: &str = "#e879f9";
-const ACCENT_GOLD: &str = "#facc15";
-const ACCENT_EMERALD: &str = "#34d399";
-const ACCENT_RED: &str = "#f87171";
-const TEXT_PRIMARY: &str = "#f1f5f9";
-const TEXT_MUTED: &str = "#94a3b8";
-
-const TS_BRAND: TextStyle = TextStyle::new(13.0, 700.0);
-const TS_HEADING: TextStyle = TextStyle::new(11.5, 600.0);
-const TS_BODY: TextStyle = TextStyle::new(12.5, 400.0);
-const TS_LABEL: TextStyle = TextStyle::new(11.5, 500.0);
-const TS_MONO: TextStyle = TextStyle::new(11.5, 500.0).mono();
-const TS_MICRO: TextStyle = TextStyle::new(10.5, 500.0).mono();
+fn scalar_frac(val: &ParamValue, lo: f32, hi: f32) -> f32 {
+    let span = hi - lo;
+    if !span.is_finite() || span.abs() <= 1e-6 {
+        return 0.0;
+    }
+    let raw = match *val {
+        ParamValue::Float(v) => v,
+        ParamValue::Int(v) => v as f32,
+        ParamValue::Uint(v) => v as f32,
+        _ => return 0.0,
+    };
+    ((raw - lo) / span).clamp(0.0, 1.0)
+}
 
 pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
+    let t = &s.theme;
     let mut root = col()
         .key("studio-root")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(hex(BG_WINDOW))
-        .child(header_bar(s));
+        .fill(t.bg)
+        .child(header_strip(s));
 
     if let Some(err) = &s.last_error {
-        let single_line = err.lines().next().unwrap_or(err.as_str()).to_string();
+        let line = err.lines().next().unwrap_or(err.as_str()).to_string();
         root = root.child(
             row()
                 .key("error-banner")
@@ -75,13 +84,13 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
                 .h(28.0)
                 .px(14.0)
                 .center_y()
-                .fill(hex(ACCENT_RED).alpha(0.18))
-                .border(1.0, hex(ACCENT_RED).alpha(0.45))
+                .fill(t.danger.alpha(0.14))
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.danger.alpha(0.35))
                 .child(
-                    text(format!("Error (showing last valid frame): {single_line}"))
+                    text(format!("error: {line}"))
                         .key("err-text")
-                        .font(TS_MONO)
-                        .color(hex(ACCENT_RED)),
+                        .font(TS_MICRO)
+                        .color(t.danger),
                 ),
         );
     }
@@ -91,443 +100,655 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(1.0)
-        .fill(hex(BORDER_SUBTLE))
         .child(pass_graph_panel(s))
         .child(viewport_panel(s))
         .child(inspector_panel(s));
 
-    root.child(workspace).child(transport_bar(s))
+    root = root.child(workspace);
+
+    if s.drawer_mode != AnimDrawerMode::Collapsed {
+        root = root.child(animation_drawer(s));
+    }
+
+    root.child(transport_bar(s))
 }
 
-fn header_bar(s: &StudioState) -> El {
+fn header_strip(s: &StudioState) -> El {
+    let t = &s.theme;
     let scene_name = s
         .scene_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("scene.sheaf");
-    let view_label = match &s.inspect_node {
-        Some(id) => format!("VIEW: {id}"),
-        None => format!("VIEW: {} (OUT)", s.graph.output),
-    };
-    let pool_info = format!(
-        "{} passes · pool {} alloc / {} peak",
-        s.last_pass_count, s.last_pool_stats.allocated, s.last_pool_stats.peak_live
-    );
 
-    row()
-        .key("header-bar")
-        .w_full()
-        .h(44.0)
-        .px(14.0)
+    let is_stateful = s.graph.scene.mode == ExecutionMode::Stateful;
+
+    let mut island = row()
+        .key("dynamic-island")
+        .h(34.0)
+        .px(12.0)
+        .radius(17.0)
         .center_y()
-        .justify_between()
-        .fill(hex(BG_PANEL))
-        .border_sides([0.0, 0.0, 1.0, 0.0], hex(BORDER_SUBTLE))
+        .gap(9.0)
+        .fill(t.surface)
+        .border(1.0, t.border())
         .child(
             row()
-                .key("hdr-left")
-                .center_y()
-                .gap(10.0)
+                .key("theme-dot")
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(t.hover_bg())
+                .on_press(|s: &mut StudioState| s.cycle_theme())
                 .child(
-                    el().key("brand-pill")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(hex(ACCENT_CYAN).alpha(0.18))
-                        .child(text("SHEAF STUDIO").font(TS_BRAND).color(hex(ACCENT_CYAN))),
-                )
-                .child(
-                    text(format!(
-                        "{scene_name}  ({}x{} @ {}fps)",
-                        s.graph.scene.width, s.graph.scene.height, s.graph.scene.fps
-                    ))
-                    .key("scene-meta")
-                    .font(TS_LABEL)
-                    .color(hex(TEXT_PRIMARY)),
-                )
-                .child(
-                    el().key("view-pill")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(5.0)
-                        .fill(if s.inspect_node.is_some() {
-                            hex(ACCENT_GOLD).alpha(0.18)
-                        } else {
-                            hex(BG_CARD)
-                        })
-                        .on_press(|s: &mut StudioState| s.set_inspect_node(None))
-                        .child(
-                            text(view_label)
-                                .font(TS_MONO)
-                                .color(if s.inspect_node.is_some() {
-                                    hex(ACCENT_GOLD)
-                                } else {
-                                    hex(TEXT_MUTED)
-                                }),
-                        ),
+                    el().size(9.0, 9.0)
+                        .radius(4.5)
+                        .fill(t.accent)
+                        .border(1.0, t.text.alpha(0.28)),
                 ),
         )
         .child(
             row()
-                .key("hdr-right")
+                .key("hdr-scene")
                 .center_y()
-                .gap(8.0)
+                .gap(7.0)
+                .child(text("sheaf").font(TS_WORDMARK).color(t.text))
                 .child(
-                    text(pool_info)
-                        .key("pool-stats")
-                        .font(TS_MICRO)
-                        .color(hex(TEXT_MUTED)),
-                )
-                .child(action_button("reload-btn", "Reload", false, |s| {
-                    s.reload_from_disk();
-                }))
-                .child(action_button(
-                    "save-btn",
-                    if s.dirty { "Save *" } else { "Save" },
-                    s.dirty,
-                    |s| {
-                        s.save_scene();
-                    },
-                )),
+                    text(format!(
+                        "{scene_name} · {}×{} · {}fps",
+                        s.graph.scene.width, s.graph.scene.height, s.graph.scene.fps
+                    ))
+                    .font(TS_MICRO)
+                    .color(t.subtext),
+                ),
         )
+        .child(v_divider(t, 12.0));
+
+    if let Some(insp) = &s.inspect_node {
+        island = island.child(
+            el().key("route-pill")
+                .px(8.0)
+                .py(3.0)
+                .radius(10.0)
+                .fill(t.accent.alpha(0.14))
+                .hover_fill(t.accent.alpha(0.22))
+                .on_press(|s: &mut StudioState| s.set_inspect_node(None))
+                .child(
+                    text(format!(
+                        "● {insp} × · {}p · {}/{} pool",
+                        s.last_pass_count, s.last_pool_stats.allocated, s.last_pool_stats.peak_live
+                    ))
+                    .font(TS_MICRO)
+                    .color(t.accent),
+                ),
+        );
+    } else {
+        island = island.child(
+            text(format!(
+                "{} · {}p · {}/{} pool",
+                s.graph.output,
+                s.last_pass_count,
+                s.last_pool_stats.allocated,
+                s.last_pool_stats.peak_live
+            ))
+            .key("route-status")
+            .font(TS_MICRO)
+            .color(t.subtext),
+        );
+    }
+
+    island = island.child(v_divider(t, 12.0)).child(
+        row()
+            .key("hdr-actions")
+            .center_y()
+            .gap(2.0)
+            .child(ghost_pill(
+                t,
+                "mode-btn",
+                if is_stateful { "Stateful" } else { "Timeline" },
+                is_stateful,
+                |s| s.toggle_execution_mode(),
+            ))
+            .child(ghost_pill(
+                t,
+                "dope-btn",
+                "Dope",
+                s.drawer_mode == AnimDrawerMode::Dopesheet,
+                |s| {
+                    s.drawer_mode = if s.drawer_mode == AnimDrawerMode::Dopesheet {
+                        AnimDrawerMode::Collapsed
+                    } else {
+                        AnimDrawerMode::Dopesheet
+                    };
+                },
+            ))
+            .child(ghost_pill(
+                t,
+                "curve-btn",
+                "Curve",
+                s.drawer_mode == AnimDrawerMode::Curve,
+                |s| {
+                    s.drawer_mode = if s.drawer_mode == AnimDrawerMode::Curve {
+                        AnimDrawerMode::Collapsed
+                    } else {
+                        AnimDrawerMode::Curve
+                    };
+                },
+            ))
+            .child(ghost_pill(t, "reload-btn", "Reload", false, |s| {
+                s.reload_from_disk();
+            }))
+            .child(ghost_pill(
+                t,
+                "save-btn",
+                if s.dirty { "Save •" } else { "Save" },
+                s.dirty,
+                |s| s.save_scene(),
+            )),
+    );
+
+    row()
+        .key("header-strip")
+        .w_full()
+        .h(48.0)
+        .px(14.0)
+        .center_y()
+        .fill(t.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline())
+        .child(spacer().grow(1.0))
+        .child(island)
+        .child(spacer().grow(1.0))
 }
 
 fn pass_graph_panel(s: &StudioState) -> El {
+    let t = &s.theme;
+    let active_view_id = s.inspect_node.as_ref().unwrap_or(&s.graph.output);
+
     let mut list = col()
         .key("pass-list")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(6.0)
+        .gap(2.0)
         .scroll(ScrollSpec::default());
 
     for pass in &s.compiled.passes {
-        let node = &s.graph.nodes[pass.node_index];
+        let Some(node) = s.graph.node(&pass.id) else {
+            continue;
+        };
         let node_id = node.id.clone();
-        let is_selected = s.selected_node == node_id;
-        let is_viewed = s.inspect_node.as_ref() == Some(&node_id)
-            || (s.inspect_node.is_none() && node_id == s.graph.output);
+        let is_selected = node_id == s.selected_node;
+        let is_viewed = &node_id == active_view_id;
 
-        let (kind_tag, accent_hex, subtitle) = match &node.kind {
+        let (kind_tag, subtitle) = match &node.kind {
             NodeKind::Shader { path, inputs, .. } => {
-                let deps: Vec<_> = inputs.values().map(|id| id.as_str()).collect();
-                let sub = if deps.is_empty() {
-                    path.clone()
+                let short_path = path.strip_prefix("shaders/").unwrap_or(path);
+                let sub = if inputs.is_empty() {
+                    short_path.to_string()
                 } else {
-                    format!("← {} · {path}", deps.join(", "))
+                    let sources: Vec<&str> = inputs.values().map(|n| n.0.as_str()).collect();
+                    format!("← {} · {short_path}", sources.join(","))
                 };
-                ("SHADER", ACCENT_CYAN, sub)
+                ("wgsl", sub)
             }
-            NodeKind::Composite { base, layers } => (
-                "COMP",
-                ACCENT_EMERALD,
-                format!("← {base} + {} layer(s)", layers.len()),
-            ),
-            NodeKind::Text { content, .. } => ("TEXT", ACCENT_GOLD, content.replace('\n', " ")),
-            NodeKind::Overlay { path, .. } => ("IMG", ACCENT_MAGENTA, path.clone()),
-            NodeKind::Feedback { source, .. } => {
-                ("FEED", ACCENT_MAGENTA, format!("↺ prev({source})"))
+            NodeKind::Composite { base, layers } => {
+                ("comp", format!("← {base} + {}", layers.len()))
+            }
+            NodeKind::Text { content, .. } => ("text", content.replace('\n', " ")),
+            NodeKind::Overlay { path, .. } => {
+                let short = path.strip_prefix("overlays/").unwrap_or(path);
+                ("img", short.to_string())
+            }
+            NodeKind::Feedback { source, .. } => ("feed", format!("← prev({source})")),
+            NodeKind::Switch { cases, default, .. } => {
+                let active_branch = s
+                    .resolved_switch_index(&node_id)
+                    .and_then(|idx| cases.get(idx))
+                    .unwrap_or(default);
+                ("sw", format!("⇒ {active_branch} ({} cases)", cases.len()))
             }
         };
 
         let sel_id = node_id.clone();
         let view_id = node_id.clone();
 
-        let card = col()
-            .key(format!("pass-card-{}", node_id.0))
+        let mut row_el = col()
+            .key(format!("pass-row-{}", node_id.0))
             .w_full()
-            .padding(9.0)
-            .gap(4.0)
-            .radius(6.0)
+            .px(10.0)
+            .py(6.5)
+            .gap(2.5)
+            .radius(8.0)
             .fill(if is_selected {
-                hex(BG_CARD_ACTIVE)
+                t.overlay
             } else {
-                hex(BG_CARD)
+                Color::TRANSPARENT
             })
-            .border(
-                1.0,
-                if is_selected {
-                    hex(ACCENT_CYAN).alpha(0.65)
-                } else {
-                    hex(BORDER_SUBTLE)
-                },
-            )
+            .hover_fill(if is_selected { t.overlay } else { t.hover_bg() })
             .on_press(move |s: &mut StudioState| {
                 s.selected_node = sel_id.clone();
-            })
+            });
+
+        if is_selected {
+            row_el = row_el.border(1.0, t.accent.alpha(0.32));
+        }
+
+        row_el = row_el
             .child(
                 row()
-                    .key("card-top")
+                    .key("row-top")
                     .w_full()
                     .center_y()
                     .justify_between()
                     .child(
                         row()
-                            .key("card-id-row")
+                            .key("row-id")
                             .center_y()
-                            .gap(6.0)
-                            .child(
-                                el().key("tag")
-                                    .px(5.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(hex(accent_hex).alpha(0.18))
-                                    .child(text(kind_tag).font(TS_MICRO).color(hex(accent_hex))),
-                            )
-                            .child(
-                                text(format!("[{}] {}", pass.pass_index, node_id))
-                                    .font(TS_LABEL)
-                                    .color(hex(TEXT_PRIMARY)),
-                            ),
+                            .gap(7.0)
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(if is_viewed {
+                                t.accent
+                            } else {
+                                t.text.alpha(0.22)
+                            }))
+                            .child(text(node_id.0.clone()).font(TS_ROW).color(if is_selected {
+                                t.text
+                            } else {
+                                t.subtext
+                            })),
                     )
                     .child(
-                        el().key("view-btn")
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(if is_viewed {
-                                hex(ACCENT_GOLD).alpha(0.22)
-                            } else {
-                                hex(BG_PANEL)
-                            })
-                            .on_press(move |s: &mut StudioState| {
-                                if s.inspect_node.as_ref() == Some(&view_id)
-                                    || view_id == s.graph.output
-                                {
-                                    s.set_inspect_node(None);
-                                } else {
-                                    s.set_inspect_node(Some(view_id.clone()));
-                                }
-                            })
+                        row()
+                            .key("row-meta")
+                            .center_y()
+                            .gap(6.0)
+                            .child(text(kind_tag).font(TS_MICRO).color(t.muted))
                             .child(
-                                text(if is_viewed { "LIVE" } else { "View" })
-                                    .font(TS_MICRO)
-                                    .color(if is_viewed {
-                                        hex(ACCENT_GOLD)
+                                el().key("view-toggle")
+                                    .px(5.0)
+                                    .py(1.5)
+                                    .radius(5.0)
+                                    .fill(if is_viewed {
+                                        t.accent.alpha(0.14)
                                     } else {
-                                        hex(TEXT_MUTED)
-                                    }),
+                                        Color::TRANSPARENT
+                                    })
+                                    .hover_fill(t.hover_bg())
+                                    .on_press(move |s: &mut StudioState| {
+                                        if s.inspect_node.as_ref() == Some(&view_id)
+                                            || view_id == s.graph.output
+                                        {
+                                            s.set_inspect_node(None);
+                                        } else {
+                                            s.set_inspect_node(Some(view_id.clone()));
+                                        }
+                                    })
+                                    .child(
+                                        text(if is_viewed { "live" } else { "view" })
+                                            .font(TS_MICRO)
+                                            .color(if is_viewed { t.accent } else { t.muted }),
+                                    ),
                             ),
                     ),
             )
             .child(
                 row()
-                    .key("card-sub")
+                    .key("row-sub")
                     .w_full()
+                    .pl(13.0)
                     .center_y()
                     .justify_between()
                     .gap(6.0)
                     .child(
-                        text(format_pass_subtitle(&subtitle, 25))
+                        text(format_pass_subtitle(&subtitle, 22))
                             .font(TS_MICRO)
-                            .color(hex(TEXT_MUTED)),
+                            .color(t.muted),
                     )
                     .child(
-                        text(format!("live→p{}", pass.last_use_pass))
+                        text(format!("p{}→p{}", pass.pass_index, pass.last_use_pass))
                             .font(TS_MICRO)
-                            .color(hex(TEXT_MUTED)),
+                            .color(t.muted),
                     ),
             );
 
-        list = list.child(card);
+        list = list.child(row_el);
     }
 
-    col()
+    let mut panel = col()
         .key("pass-graph-panel")
-        .w(275.0)
+        .w(244.0)
         .h_full()
         .min_h(0.0)
-        .padding(12.0)
-        .gap(10.0)
-        .fill(hex(BG_PANEL))
+        .px(10.0)
+        .py(12.0)
+        .gap(8.0)
+        .fill(t.surface)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.hairline())
         .child(
             row()
                 .key("pg-header")
                 .w_full()
+                .px(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("PASS GRAPH").font(TS_HEADING).color(hex(TEXT_MUTED)))
+                .child(text("PASSES").font(TS_SECTION).color(t.muted))
                 .child(
-                    text(format!("target: {}", s.compiled.target))
+                    text(format!("→ {}", s.compiled.target))
                         .font(TS_MICRO)
-                        .color(hex(ACCENT_CYAN)),
+                        .color(t.subtext),
                 ),
         )
-        .child(list)
+        .child(list);
+
+    if !s.graph.tracks.is_empty() {
+        let cur_t = s.current_sample().seconds();
+        let mut tlist = col()
+            .key("track-list")
+            .w_full()
+            .gap(2.0)
+            .max_h(168.0)
+            .scroll(ScrollSpec::default());
+
+        for (tid, track) in &s.graph.tracks {
+            let is_sel = s.selected_track.as_ref() == Some(tid);
+            let kind_str = match &track.kind {
+                TrackKind::Curve(c) => format!("{}k", c.keys.len()),
+                TrackKind::Sampled(_) => "lut".to_string(),
+            };
+            let val_now = track.eval(cur_t);
+            let pick_tid = tid.clone();
+            tlist = tlist.child(
+                row()
+                    .key(format!("tr-row-{}", tid.0))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(if is_sel {
+                        t.overlay
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if is_sel { t.overlay } else { t.hover_bg() })
+                    .on_press(move |s: &mut StudioState| {
+                        s.selected_track = Some(pick_tid.clone());
+                        s.selected_key = Some(0);
+                        if s.drawer_mode == AnimDrawerMode::Collapsed {
+                            s.drawer_mode = AnimDrawerMode::Curve;
+                        }
+                    })
+                    .child(
+                        row()
+                            .key("tr-left")
+                            .center_y()
+                            .gap(6.0)
+                            .child(el().size(5.0, 5.0).radius(2.5).fill(if is_sel {
+                                t.accent
+                            } else {
+                                t.muted
+                            }))
+                            .child(text(tid.0.clone()).font(TS_LABEL).color(if is_sel {
+                                t.text
+                            } else {
+                                t.subtext
+                            })),
+                    )
+                    .child(
+                        row()
+                            .key("tr-right")
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                text(format!("{val_now:.2}"))
+                                    .font(TS_MICRO)
+                                    .color(if is_sel { t.accent } else { t.subtext }),
+                            )
+                            .child(text(kind_str).font(TS_MICRO).color(t.muted)),
+                    ),
+            );
+        }
+
+        panel = panel
+            .child(h_divider(t))
+            .child(
+                row()
+                    .key("tr-header")
+                    .w_full()
+                    .px(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(text("TRACKS").font(TS_SECTION).color(t.muted))
+                    .child(
+                        text(format!("{}", s.graph.tracks.len()))
+                            .font(TS_MICRO)
+                            .color(t.subtext),
+                    ),
+            )
+            .child(tlist);
+    }
+
+    panel
 }
 
 fn viewport_panel(s: &StudioState) -> El {
-    let badge = match &s.inspect_node {
-        Some(id) => format!("Inspecting pass `{id}` (upstream only)"),
-        None => format!("Final Output `{}` (ACES + sRGB)", s.graph.output),
-    };
-
+    let t = &s.theme;
     col()
         .key("viewport-panel")
         .grow(1.0)
         .h_full()
         .min_h(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .fill(hex(BG_VIEWPORT))
-        .child(
-            row()
-                .key("vp-top")
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(text(badge).font(TS_MICRO).color(hex(TEXT_MUTED)))
-                .child(
-                    text(format!(
-                        "{}x{} · Rgba16Float HDR",
-                        s.graph.scene.width, s.graph.scene.height
-                    ))
-                    .font(TS_MICRO)
-                    .color(hex(TEXT_MUTED)),
-                ),
-        )
+        .padding(10.0)
+        .fill(t.bg)
         .child(
             rune::effect(VIEWPORT_SLOT)
                 .key("viewport-effect")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .radius(6.0)
-                .border(1.0, hex(BORDER_SUBTLE)),
+                .radius(8.0)
+                .border(1.0, t.hairline()),
         )
 }
 
 fn inspector_panel(s: &StudioState) -> El {
+    let t = &s.theme;
     let mut body = col()
         .key("inspector-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(12.0)
         .scroll(ScrollSpec::default());
 
     let node_id = s.selected_node.clone();
     if let Some(node) = s.graph.node(&node_id) {
         match &node.kind {
             NodeKind::Shader { path, inputs, .. } => {
-                body = body.child(info_card("WGSL SOURCE", path));
+                body = body.child(kv_section(t, "SOURCE", path));
                 if !inputs.is_empty() {
-                    let wire_str = inputs
+                    let wires = inputs
                         .iter()
                         .map(|(k, v)| format!("{k} ← {v}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    body = body.child(info_card("TEXTURE SOCKETS", &wire_str));
+                    body = body.child(kv_section(t, "SOCKETS", &wires));
                 }
 
                 if let Some(refl) = s.reflected.get(&node_id)
                     && let Some(block) = &refl.uniform_block
                 {
-                    body = body.child(
-                        text(format!(
-                            "NAGA UNIFORMS ({} B @ binding {})",
-                            block.total_size, block.binding
-                        ))
-                        .key("naga-hdr")
-                        .font(TS_HEADING)
-                        .color(hex(TEXT_MUTED)),
-                    );
+                    let mut user_fields = col().key("uniform-fields").w_full().gap(12.0);
+                    let mut builtin_rows = col().key("builtin-rows").w_full().gap(4.0);
+                    let mut has_user = false;
+                    let mut has_builtin = false;
 
                     for field in &block.fields {
                         let is_builtin =
                             matches!(field.name.as_str(), "time" | "frame" | "resolution");
-                        let value_info = s.effective_param(&node_id, &field.name);
-                        let value_str = if is_builtin {
-                            match field.name.as_str() {
+                        if is_builtin {
+                            has_builtin = true;
+                            let val_str = match field.name.as_str() {
                                 "time" => format!("{:.3}s", s.current_sample().seconds()),
                                 "frame" => format!("{}", s.frame),
                                 "resolution" => {
-                                    format!("[{}, {}]", s.graph.scene.width, s.graph.scene.height)
+                                    format!("{}×{}", s.graph.scene.width, s.graph.scene.height)
                                 }
                                 _ => "-".to_string(),
-                            }
-                        } else {
-                            match value_info {
-                                Some((val, _)) => format!("{val}"),
-                                None => "-".to_string(),
-                            }
-                        };
-                        let is_anim = value_info.is_some_and(|(_, a)| a);
-
-                        let mut row_ctrl = row()
-                            .key(format!("u-row-{}", field.name))
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .child(text(value_str).font(TS_MONO).color(if is_builtin {
-                                hex(TEXT_MUTED)
-                            } else if is_anim {
-                                hex(ACCENT_GOLD)
-                            } else {
-                                hex(ACCENT_CYAN)
-                            }));
-
-                        if !is_builtin {
-                            let n_dec = node_id.clone();
-                            let f_dec = field.name.clone();
-                            let n_inc = node_id.clone();
-                            let f_inc = field.name.clone();
-                            row_ctrl = row_ctrl.child(
+                            };
+                            builtin_rows = builtin_rows.child(
                                 row()
-                                    .key("step-btns")
-                                    .gap(4.0)
-                                    .child(stepper_btn("dec", "−", move |s| {
-                                        s.adjust_shader_param(&n_dec, &f_dec, -1.0);
-                                    }))
-                                    .child(stepper_btn("inc", "+", move |s| {
-                                        s.adjust_shader_param(&n_inc, &f_inc, 1.0);
-                                    })),
+                                    .key(format!("b-{}", field.name))
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .child(text(field.name.clone()).font(TS_MICRO).color(t.muted))
+                                    .child(text(val_str).font(TS_MICRO).color(t.subtext)),
                             );
+                            continue;
                         }
 
-                        let meta = match field.range {
-                            Some((lo, hi)) => {
-                                format!("{} · +{}B · [{lo}..{hi}]", field.ty, field.offset)
-                            }
-                            None => format!("{} · +{}B", field.ty, field.offset),
+                        has_user = true;
+                        let value_info = s.effective_param(&node_id, &field.name);
+                        let (value_str, is_anim, cur_val) = match value_info {
+                            Some((val, anim)) => (format!("{val}"), anim, Some(val)),
+                            None => ("-".to_string(), false, None),
                         };
 
-                        body = body.child(
+                        let anim_state = s.param_anim_state(&node_id, &field.name);
+
+                        let n_dec = node_id.clone();
+                        let f_dec = field.name.clone();
+                        let n_inc = node_id.clone();
+                        let f_inc = field.name.clone();
+
+                        let mut name_row = row().key("uf-name").center_y().gap(5.0);
+
+                        if let Some((is_track, on_key, is_sampled, _)) = &anim_state {
+                            let n_kf = node_id.clone();
+                            let f_kf = field.name.clone();
+                            name_row = name_row.child(keyframe_toggle_btn(
+                                t,
+                                &format!("kf-{}", field.name),
+                                *is_track,
+                                *on_key,
+                                *is_sampled,
+                                move |s: &mut StudioState| {
+                                    s.toggle_param_keyframe(&n_kf, &f_kf);
+                                },
+                            ));
+                        }
+
+                        name_row =
+                            name_row.child(text(field.name.clone()).font(TS_LABEL).color(t.text));
+
+                        let mut field_col =
                             col()
-                                .key(format!("field-{}", field.name))
+                                .key(format!("uf-{}", field.name))
                                 .w_full()
-                                .padding(8.0)
-                                .gap(4.0)
-                                .radius(6.0)
-                                .fill(hex(BG_CARD))
-                                .border(1.0, hex(BORDER_SUBTLE))
+                                .gap(5.0)
                                 .child(
                                     row()
-                                        .key("f-top")
+                                        .key("uf-top")
                                         .w_full()
                                         .center_y()
                                         .justify_between()
+                                        .child(name_row)
                                         .child(
-                                            text(field.name.clone())
-                                                .font(TS_LABEL)
-                                                .color(hex(TEXT_PRIMARY)),
-                                        )
-                                        .child(
-                                            text(if is_builtin {
-                                                "builtin"
-                                            } else if is_anim {
-                                                "keyframed"
-                                            } else {
-                                                "const"
-                                            })
-                                            .font(TS_MICRO)
-                                            .color(hex(TEXT_MUTED)),
+                                            row()
+                                                .key("uf-right")
+                                                .center_y()
+                                                .gap(4.0)
+                                                .child(text(value_str).font(TS_MONO).color(
+                                                    if is_anim { t.accent } else { t.subtext },
+                                                ))
+                                                .child(mini_step(t, "dec", "−", move |s| {
+                                                    s.adjust_shader_param(&n_dec, &f_dec, -1.0);
+                                                }))
+                                                .child(mini_step(t, "inc", "+", move |s| {
+                                                    s.adjust_shader_param(&n_inc, &f_inc, 1.0);
+                                                })),
                                         ),
-                                )
-                                .child(row_ctrl)
-                                .child(text(meta).font(TS_MICRO).color(hex(TEXT_MUTED))),
-                        );
+                                );
+
+                        if let (Some((lo, hi)), Some(val)) = (field.range, cur_val) {
+                            let frac = scalar_frac(&val, lo, hi);
+                            let n_drag = node_id.clone();
+                            let f_drag = field.name.clone();
+                            field_col = field_col.child(continuous_slider_phase(
+                                t,
+                                &format!("sl-{}", field.name),
+                                frac,
+                                move |s: &mut StudioState, f: f32, phase: Phase| {
+                                    s.set_shader_param_normalized_drag(&n_drag, &f_drag, f, phase);
+                                },
+                            ));
+                        }
+
+                        let mut meta_row = row()
+                            .key("uf-meta")
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                text(format!("{} · +{}B", field.ty, field.offset))
+                                    .font(TS_MICRO)
+                                    .color(t.muted),
+                            );
+
+                        if let Some((_, _, _, Some(tid))) = anim_state {
+                            let open_tid = tid.clone();
+                            meta_row = meta_row.child(
+                                el().key(format!("open-tr-{}", tid.0))
+                                    .px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(t.accent.alpha(0.12))
+                                    .hover_fill(t.accent.alpha(0.22))
+                                    .on_press(move |s: &mut StudioState| {
+                                        s.selected_track = Some(open_tid.clone());
+                                        s.drawer_mode = AnimDrawerMode::Curve;
+                                    })
+                                    .child(
+                                        text(format!("@{}", tid.0)).font(TS_MICRO).color(t.accent),
+                                    ),
+                            );
+                        } else if let Some((lo, hi)) = field.range {
+                            meta_row = meta_row
+                                .child(text(format!("{lo}..{hi}")).font(TS_MICRO).color(t.muted));
+                        }
+
+                        field_col = field_col.child(meta_row);
+                        user_fields = user_fields.child(field_col);
+                    }
+
+                    if has_user {
+                        body = body
+                            .child(h_divider(t))
+                            .child(
+                                row()
+                                    .key("u-hdr")
+                                    .w_full()
+                                    .justify_between()
+                                    .child(text("UNIFORMS").font(TS_SECTION).color(t.muted))
+                                    .child(
+                                        text(format!(
+                                            "{} B · @binding({})",
+                                            block.total_size, block.binding
+                                        ))
+                                        .font(TS_MICRO)
+                                        .color(t.muted),
+                                    ),
+                            )
+                            .child(user_fields);
+                    }
+
+                    if has_builtin {
+                        body = body
+                            .child(h_divider(t))
+                            .child(text("BUILTINS").font(TS_SECTION).color(t.muted))
+                            .child(builtin_rows);
                     }
                 }
             }
@@ -536,205 +757,956 @@ fn inspector_panel(s: &StudioState) -> El {
                 for l in layers {
                     desc.push_str(&format!("\n+ {} ({})", l.source, l.blend));
                 }
-                body = body.child(info_card("COMPOSITE STACK", &desc));
+                body = body.child(kv_section(t, "COMPOSITE STACK", &desc));
             }
             NodeKind::Text { content, .. } => {
-                body = body.child(info_card("TEXT CONTENT", content));
+                body = body.child(kv_section(t, "TEXT CONTENT", content));
             }
             NodeKind::Overlay { path, .. } => {
-                body = body.child(info_card("OVERLAY PNG", path));
+                body = body.child(kv_section(t, "OVERLAY IMAGE", path));
             }
             NodeKind::Feedback { source, init } => {
                 let init_str = init
                     .as_ref()
                     .map_or_else(|| "none (clear)".to_string(), |n| n.0.clone());
-                body = body.child(info_card(
-                    "CROSS-FRAME FEEDBACK",
+                body = body.child(kv_section(
+                    t,
+                    "FEEDBACK",
                     &format!("source(t-1): {source}\ninit: {init_str}"),
                 ));
+            }
+            NodeKind::Switch {
+                selector,
+                cases,
+                default,
+            } => {
+                let active_idx = s.resolved_switch_index(&node_id);
+                let val_now =
+                    selector.eval_with_tracks(s.current_sample().seconds(), &s.graph.tracks);
+                body = body.child(kv_section(
+                    t,
+                    "SWITCH SELECTOR",
+                    &format!(
+                        "mode: {}\neval: {val_now}\ndefault: {default}",
+                        s.graph.scene.mode
+                    ),
+                ));
+
+                let mut branch_col = col().key("sw-branches").w_full().gap(4.0);
+                let auto_nid = node_id.clone();
+                let is_auto = s
+                    .switch_overrides
+                    .get(&node_id)
+                    .copied()
+                    .flatten()
+                    .is_none();
+                branch_col = branch_col.child(switch_branch_btn(
+                    t,
+                    "sw-auto",
+                    "Auto (Timeline selector)",
+                    is_auto,
+                    move |s| s.set_switch_override(&auto_nid, None),
+                ));
+
+                for (idx, case_id) in cases.iter().enumerate() {
+                    let nid = node_id.clone();
+                    let is_active = active_idx == Some(idx);
+                    branch_col = branch_col.child(switch_branch_btn(
+                        t,
+                        &format!("sw-case-{idx}"),
+                        &format!("{idx}: {case_id}"),
+                        is_active,
+                        move |s| s.set_switch_override(&nid, Some(idx)),
+                    ));
+                }
+                body = body
+                    .child(h_divider(t))
+                    .child(text("BRANCH OVERRIDE").font(TS_SECTION).color(t.muted))
+                    .child(branch_col);
             }
         }
     }
 
     col()
         .key("inspector-panel")
-        .w(310.0)
+        .w(286.0)
         .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .px(14.0)
+        .py(12.0)
         .gap(10.0)
-        .fill(hex(BG_PANEL))
+        .fill(t.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline())
         .child(
             row()
                 .key("insp-header")
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(text("INSPECTOR").font(TS_HEADING).color(hex(TEXT_MUTED)))
-                .child(
-                    text(s.selected_node.0.clone())
-                        .font(TS_MONO)
-                        .color(hex(ACCENT_CYAN)),
-                ),
+                .child(text("INSPECTOR").font(TS_SECTION).color(t.muted))
+                .child(text(s.selected_node.0.clone()).font(TS_MONO).color(t.text)),
         )
         .child(body)
 }
 
+fn keyframe_toggle_btn(
+    t: &StudioTheme,
+    key: &str,
+    is_track: bool,
+    on_key: bool,
+    is_sampled: bool,
+    on_click: impl Fn(&mut StudioState) + 'static,
+) -> El {
+    let mut shape = Shape::new().view_box(12.0, 12.0);
+    if is_sampled {
+        shape = shape.stroke(
+            [[1.5, 8.5], [4.0, 3.0], [6.5, 9.0], [9.0, 3.5], [10.5, 6.0]],
+            1.4,
+            t.accent,
+        );
+    } else {
+        let pts = [[6.0, 2.0], [10.0, 6.0], [6.0, 10.0], [2.0, 6.0]];
+        if on_key {
+            shape = shape.fill(pts, t.accent);
+        } else if is_track {
+            shape = shape.fill(pts, t.accent.alpha(0.35)).stroke_with(
+                pts,
+                true,
+                1.3,
+                LineCap::Round,
+                t.accent,
+            );
+        } else {
+            shape = shape.stroke_with(pts, true, 1.2, LineCap::Round, t.muted);
+        }
+    }
+
+    row()
+        .key(key.to_string())
+        .size(16.0, 16.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(t.hover_bg())
+        .on_press(on_click)
+        .child(el().size(12.0, 12.0).shape(shape))
+}
+
+fn switch_branch_btn(
+    t: &StudioTheme,
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&mut StudioState) + 'static,
+) -> El {
+    row()
+        .key(key.to_string())
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(6.0)
+        .center_y()
+        .justify_between()
+        .fill(if active {
+            t.accent.alpha(0.14)
+        } else {
+            t.elevated
+        })
+        .hover_fill(if active {
+            t.accent.alpha(0.22)
+        } else {
+            t.overlay
+        })
+        .border(
+            1.0,
+            if active {
+                t.accent.alpha(0.45)
+            } else {
+                t.hairline()
+            },
+        )
+        .on_press(on_click)
+        .child(text(label.to_string()).font(TS_MICRO).color(if active {
+            t.accent
+        } else {
+            t.subtext
+        }))
+}
+
+fn animation_drawer(s: &StudioState) -> El {
+    let t = &s.theme;
+    let mode = s.drawer_mode;
+
+    let mut header = row()
+        .key("drawer-header")
+        .w_full()
+        .h(32.0)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .fill(t.surface)
+        .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline())
+        .child(
+            row()
+                .key("drawer-tabs")
+                .center_y()
+                .gap(4.0)
+                .child(text("ANIMATION").font(TS_SECTION).color(t.muted))
+                .child(v_divider(t, 10.0))
+                .child(ghost_pill(
+                    t,
+                    "tab-dopesheet",
+                    "Dopesheet",
+                    mode == AnimDrawerMode::Dopesheet,
+                    |s| s.drawer_mode = AnimDrawerMode::Dopesheet,
+                ))
+                .child(ghost_pill(
+                    t,
+                    "tab-curve",
+                    "F-Curve",
+                    mode == AnimDrawerMode::Curve,
+                    |s| s.drawer_mode = AnimDrawerMode::Curve,
+                ))
+                .child(s.selected_track.as_ref().map_or_else(
+                    || text("no track").font(TS_MICRO).color(t.muted),
+                    |tid| text(format!("· {}", tid.0)).font(TS_MICRO).color(t.accent),
+                )),
+        );
+
+    let mut right_tools = row().key("drawer-tools").center_y().gap(4.0);
+    if mode == AnimDrawerMode::Curve
+        && let Some(track) = s.selected_track_ref()
+    {
+        match &track.kind {
+            TrackKind::Curve(curve) => {
+                if let Some(kidx) = s.selected_key
+                    && let Some(key) = curve.keys.get(kidx)
+                {
+                    right_tools = right_tools
+                        .child(
+                            text(format!("k{kidx} {:.2}s → {:.3}", key.time, key.value))
+                                .font(TS_MICRO)
+                                .color(t.subtext),
+                        )
+                        .child(v_divider(t, 10.0))
+                        .child(handle_pill(
+                            t,
+                            "hm-auto",
+                            "Auto",
+                            key.handle_mode == HandleMode::Auto,
+                            |s| s.set_selected_key_handle_mode(HandleMode::Auto),
+                        ))
+                        .child(handle_pill(
+                            t,
+                            "hm-vec",
+                            "Vec",
+                            key.handle_mode == HandleMode::Vector,
+                            |s| s.set_selected_key_handle_mode(HandleMode::Vector),
+                        ))
+                        .child(handle_pill(
+                            t,
+                            "hm-align",
+                            "Align",
+                            key.handle_mode == HandleMode::Aligned,
+                            |s| s.set_selected_key_handle_mode(HandleMode::Aligned),
+                        ))
+                        .child(handle_pill(
+                            t,
+                            "hm-free",
+                            "Free",
+                            key.handle_mode == HandleMode::Free,
+                            |s| s.set_selected_key_handle_mode(HandleMode::Free),
+                        ))
+                        .child(v_divider(t, 10.0))
+                        .child(handle_pill(
+                            t,
+                            "ip-bez",
+                            "Bez",
+                            key.interp == Interp::Bezier,
+                            |s| s.set_selected_key_interp(Interp::Bezier),
+                        ))
+                        .child(handle_pill(
+                            t,
+                            "ip-lin",
+                            "Lin",
+                            key.interp == Interp::Linear,
+                            |s| s.set_selected_key_interp(Interp::Linear),
+                        ))
+                        .child(handle_pill(
+                            t,
+                            "ip-hold",
+                            "Hold",
+                            key.interp == Interp::Hold,
+                            |s| s.set_selected_key_interp(Interp::Hold),
+                        ))
+                        .child(v_divider(t, 10.0));
+                }
+                right_tools = right_tools
+                    .child(handle_pill(t, "kf-add", "+Key", false, |s| {
+                        s.add_key_at_playhead();
+                    }))
+                    .child(handle_pill(t, "kf-del", "Del", false, |s| {
+                        s.delete_selected_key();
+                    }));
+            }
+            TrackKind::Sampled(sampled) => {
+                right_tools = right_tools.child(
+                    text(format!(
+                        "Python LUT · {} samples @ {:.0}Hz (read-only)",
+                        sampled.values.len(),
+                        sampled.fps
+                    ))
+                    .font(TS_MICRO)
+                    .color(t.muted),
+                );
+            }
+        }
+    }
+
+    right_tools = right_tools.child(ghost_pill(t, "drawer-close", "×", false, |s| {
+        s.drawer_mode = AnimDrawerMode::Collapsed;
+    }));
+    header = header.child(right_tools);
+
+    let body = match mode {
+        AnimDrawerMode::Dopesheet => dopesheet_view(s),
+        AnimDrawerMode::Curve => curve_editor_view(s),
+        AnimDrawerMode::Collapsed => el(),
+    };
+
+    col()
+        .key("animation-drawer")
+        .w_full()
+        .h(224.0)
+        .min_h(0.0)
+        .fill(t.surface)
+        .child(header)
+        .child(body)
+}
+
+fn handle_pill(
+    t: &StudioTheme,
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&mut StudioState) + 'static,
+) -> El {
+    el().key(key.to_string())
+        .px(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(if active {
+            t.accent.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            t.accent.alpha(0.24)
+        } else {
+            t.hover_bg()
+        })
+        .on_press(on_click)
+        .child(text(label.to_string()).font(TS_MICRO).color(if active {
+            t.accent
+        } else {
+            t.subtext
+        }))
+}
+
+fn dopesheet_view(s: &StudioState) -> El {
+    let t = &s.theme;
+    if s.graph.tracks.is_empty() {
+        return row()
+            .key("dope-empty")
+            .w_full()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .child(
+                text("No tracks yet — click a ◇ diamond in the Inspector to keyframe a uniform.")
+                    .font(TS_MICRO)
+                    .color(t.muted),
+            );
+    }
+
+    let dur = s.graph.scene.duration.max(1e-3);
+    let cur_frac = (s.current_sample().seconds() / dur).clamp(0.0, 1.0) as f32;
+
+    let mut rows = col()
+        .key("dope-rows")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .px(14.0)
+        .py(8.0)
+        .scroll(ScrollSpec::default());
+
+    for (tid, track) in &s.graph.tracks {
+        let is_sel_track = s.selected_track.as_ref() == Some(tid);
+        let pick_tid = tid.clone();
+        let lane = match &track.kind {
+            TrackKind::Curve(curve) => {
+                dopesheet_curve_lane(t, tid, curve, dur, is_sel_track, s.selected_key)
+            }
+            TrackKind::Sampled(_) => dopesheet_sampled_lane(t, track, dur, is_sel_track),
+        };
+
+        rows = rows.child(
+            row()
+                .key(format!("dope-{}", tid.0))
+                .w_full()
+                .h(26.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("dope-lbl")
+                        .w(156.0)
+                        .h_full()
+                        .px(8.0)
+                        .radius(6.0)
+                        .center_y()
+                        .justify_between()
+                        .fill(if is_sel_track { t.overlay } else { t.bg })
+                        .hover_fill(t.hover_bg())
+                        .border(
+                            1.0,
+                            if is_sel_track {
+                                t.accent.alpha(0.35)
+                            } else {
+                                t.hairline()
+                            },
+                        )
+                        .on_press(move |s: &mut StudioState| {
+                            s.selected_track = Some(pick_tid.clone());
+                            s.drawer_mode = AnimDrawerMode::Curve;
+                        })
+                        .child(text(tid.0.clone()).font(TS_MICRO).color(if is_sel_track {
+                            t.text
+                        } else {
+                            t.subtext
+                        }))
+                        .child(
+                            text(match &track.kind {
+                                TrackKind::Curve(c) => format!("{}k", c.keys.len()),
+                                TrackKind::Sampled(_) => "lut".to_string(),
+                            })
+                            .font(TS_MICRO)
+                            .color(t.muted),
+                        ),
+                )
+                .child(lane_with_playhead(t, tid, cur_frac, lane)),
+        );
+    }
+
+    rows
+}
+
+fn lane_with_playhead(t: &StudioTheme, tid: &TrackId, playhead_frac: f32, content: Shape) -> El {
+    let mut ph_shape = content;
+    let x = playhead_frac.clamp(0.0, 1.0) * CURVE_VB_W;
+    ph_shape = ph_shape.line(
+        [x, 0.0],
+        [x, 26.0],
+        1.2,
+        LineCap::Butt,
+        t.accent.alpha(0.75),
+    );
+
+    let tid_click = tid.clone();
+    el().key(format!("lane-{}", tid.0))
+        .grow(1.0)
+        .h_full()
+        .radius(6.0)
+        .fill(t.bg)
+        .border(1.0, t.hairline())
+        .on_drag(move |s: &mut StudioState, d: &mut Drag, _| {
+            if d.phase == Phase::Up && d.cancelled() {
+                return;
+            }
+            let u = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            s.dopesheet_lane_drag(tid_click.clone(), u, d.phase);
+        })
+        .shape(ph_shape)
+}
+
+fn dopesheet_curve_lane(
+    t: &StudioTheme,
+    _tid: &TrackId,
+    curve: &sheaf_graph::FCurve,
+    dur: f64,
+    is_sel_track: bool,
+    selected_key: Option<usize>,
+) -> Shape {
+    let mut shape = Shape::new().view_box(CURVE_VB_W, 26.0);
+    // Subtle center horizontal rail
+    shape = shape.line(
+        [0.0, 13.0],
+        [CURVE_VB_W, 13.0],
+        1.0,
+        LineCap::Butt,
+        t.text.alpha(0.07),
+    );
+    // Connect span between first & last keyframe
+    if curve.keys.len() >= 2 {
+        let x0 = ((curve.keys[0].time / dur) as f32).clamp(0.0, 1.0) * CURVE_VB_W;
+        let x1 =
+            ((curve.keys[curve.keys.len() - 1].time / dur) as f32).clamp(0.0, 1.0) * CURVE_VB_W;
+        shape = shape.line(
+            [x0, 13.0],
+            [x1, 13.0],
+            2.0,
+            LineCap::Round,
+            if is_sel_track {
+                t.accent.alpha(0.38)
+            } else {
+                t.subtext.alpha(0.24)
+            },
+        );
+    }
+
+    for (idx, k) in curve.keys.iter().enumerate() {
+        let cx = ((k.time / dur) as f32).clamp(0.0, 1.0) * CURVE_VB_W;
+        let cy = 13.0;
+        let is_sel = is_sel_track && selected_key == Some(idx);
+        let r = if is_sel { 5.2 } else { 4.2 };
+        let col = if is_sel {
+            t.accent
+        } else if k.interp == Interp::Hold {
+            t.subtext
+        } else {
+            t.text.alpha(0.88)
+        };
+        shape = shape.fill(
+            [[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]],
+            col,
+        );
+    }
+    shape
+}
+
+fn dopesheet_sampled_lane(t: &StudioTheme, track: &Track, dur: f64, is_sel_track: bool) -> Shape {
+    let mut shape = Shape::new().view_box(CURVE_VB_W, 26.0);
+    let (lo, hi) = track.value_bounds(dur);
+    let span = (hi - lo).max(1e-4);
+    let samples = 128usize;
+    let mut pts = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let u = i as f32 / (samples - 1) as f32;
+        let v = track.eval(dur * f64::from(u));
+        let y = 22.0 - ((v - lo) / span).clamp(0.0, 1.0) * 18.0;
+        pts.push([u * CURVE_VB_W, y]);
+    }
+    shape = shape.stroke(
+        pts,
+        1.5,
+        if is_sel_track {
+            t.accent
+        } else {
+            t.accent.alpha(0.55)
+        },
+    );
+    shape
+}
+
+fn curve_editor_view(s: &StudioState) -> El {
+    let t = &s.theme;
+    let Some(track) = s.selected_track_ref() else {
+        return row()
+            .key("curve-empty")
+            .w_full()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .child(
+                text("Select a track from the left sidebar or click a uniform ◇ diamond to edit its F-curve.")
+                    .font(TS_MICRO)
+                    .color(t.muted),
+            );
+    };
+
+    let dur = s.graph.scene.duration.max(1e-3);
+    let (v_lo, v_hi) = s.track_display_bounds(track);
+    let v_mid = 0.5 * (v_lo + v_hi);
+    let v_span = (v_hi - v_lo).max(1e-4);
+
+    let to_vb = |time: f64, val: f32| -> [f32; 2] {
+        let x = ((time / dur) as f32).clamp(0.0, 1.0) * CURVE_VB_W;
+        let y = (1.0 - ((val - v_lo) / v_span).clamp(0.0, 1.0)) * CURVE_VB_H;
+        [x, y]
+    };
+
+    let mut shape = Shape::new().view_box(CURVE_VB_W, CURVE_VB_H);
+
+    // Subtle Obsidian grid (quarters in time & value).
+    for g in 1..4 {
+        let gx = CURVE_VB_W * (g as f32 / 4.0);
+        let gy = CURVE_VB_H * (g as f32 / 4.0);
+        shape = shape
+            .line(
+                [gx, 0.0],
+                [gx, CURVE_VB_H],
+                1.0,
+                LineCap::Butt,
+                t.text.alpha(0.055),
+            )
+            .line(
+                [0.0, gy],
+                [CURVE_VB_W, gy],
+                1.0,
+                LineCap::Butt,
+                t.text.alpha(0.055),
+            );
+    }
+
+    // Zero baseline if inside range.
+    if v_lo < 0.0 && v_hi > 0.0 {
+        let y0 = (1.0 - ((0.0 - v_lo) / v_span).clamp(0.0, 1.0)) * CURVE_VB_H;
+        shape = shape.line(
+            [0.0, y0],
+            [CURVE_VB_W, y0],
+            1.0,
+            LineCap::Butt,
+            t.text.alpha(0.14),
+        );
+    }
+
+    // Sample evaluated curve + subtle shaded area under curve.
+    let n_pts = 180usize;
+    let mut curve_pts = Vec::with_capacity(n_pts);
+    for i in 0..n_pts {
+        let u = i as f32 / (n_pts - 1) as f32;
+        let time = dur * f64::from(u);
+        curve_pts.push(to_vb(time, track.eval(time)));
+    }
+    let mut area_pts = Vec::with_capacity(n_pts + 2);
+    area_pts.extend_from_slice(&curve_pts);
+    area_pts.push([CURVE_VB_W, CURVE_VB_H]);
+    area_pts.push([0.0, CURVE_VB_H]);
+    shape = shape
+        .fill(area_pts, t.accent.alpha(0.09))
+        .stroke(curve_pts, 2.0, t.accent);
+
+    // Playhead indicator & live sample dot.
+    let cur_t = s.current_sample().seconds();
+    let cur_v = track.eval(cur_t);
+    let [ph_x, ph_y] = to_vb(cur_t, cur_v);
+    shape = shape
+        .line(
+            [ph_x, 0.0],
+            [ph_x, CURVE_VB_H],
+            1.2,
+            LineCap::Butt,
+            t.accent.alpha(0.65),
+        )
+        .rounded_rect([ph_x - 3.5, ph_y - 3.5, 7.0, 7.0], 3.5, t.accent);
+
+    // Bézier tangent handles & keyframe diamonds.
+    if let TrackKind::Curve(curve) = &track.kind {
+        for (idx, k) in curve.keys.iter().enumerate() {
+            let pk = to_vb(k.time, k.value);
+            let is_sel = s.selected_key == Some(idx);
+
+            if k.interp == Interp::Bezier {
+                let (in_h, out_h) = curve.effective_handles(idx);
+                let p_in = to_vb(k.time + f64::from(in_h[0]), k.value + in_h[1]);
+                let p_out = to_vb(k.time + f64::from(out_h[0]), k.value + out_h[1]);
+                let stem_col = if is_sel {
+                    t.text.alpha(0.55)
+                } else {
+                    t.subtext.alpha(0.24)
+                };
+                shape = shape
+                    .line(
+                        p_in,
+                        pk,
+                        if is_sel { 1.4 } else { 1.0 },
+                        LineCap::Round,
+                        stem_col,
+                    )
+                    .line(
+                        pk,
+                        p_out,
+                        if is_sel { 1.4 } else { 1.0 },
+                        LineCap::Round,
+                        stem_col,
+                    );
+
+                let knob_sz = if is_sel { 6.0 } else { 4.0 };
+                let half = knob_sz * 0.5;
+                let knob_col = if is_sel {
+                    t.text
+                } else {
+                    t.subtext.alpha(0.55)
+                };
+                shape = shape
+                    .rounded_rect(
+                        [p_in[0] - half, p_in[1] - half, knob_sz, knob_sz],
+                        half,
+                        knob_col,
+                    )
+                    .rounded_rect(
+                        [p_out[0] - half, p_out[1] - half, knob_sz, knob_sz],
+                        half,
+                        knob_col,
+                    );
+            }
+
+            let r = if is_sel { 6.5 } else { 5.0 };
+            if is_sel {
+                shape = shape.fill(
+                    [
+                        [pk[0], pk[1] - (r + 2.0)],
+                        [pk[0] + (r + 2.0), pk[1]],
+                        [pk[0], pk[1] + (r + 2.0)],
+                        [pk[0] - (r + 2.0), pk[1]],
+                    ],
+                    t.text,
+                );
+            }
+            shape = shape.fill(
+                [
+                    [pk[0], pk[1] - r],
+                    [pk[0] + r, pk[1]],
+                    [pk[0], pk[1] + r],
+                    [pk[0] - r, pk[1]],
+                ],
+                if is_sel { t.accent } else { t.text.alpha(0.85) },
+            );
+        }
+    }
+
+    row()
+        .key("curve-editor-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(8.0)
+        .child(
+            col()
+                .key("y-axis-labels")
+                .w(48.0)
+                .h_full()
+                .justify_between()
+                .items_end()
+                .child(text(format!("{v_hi:.2}")).font(TS_MICRO).color(t.muted))
+                .child(text(format!("{v_mid:.2}")).font(TS_MICRO).color(t.muted))
+                .child(text(format!("{v_lo:.2}")).font(TS_MICRO).color(t.muted)),
+        )
+        .child(
+            el().key("fcurve-canvas")
+                .grow(1.0)
+                .h_full()
+                .radius(8.0)
+                .fill(t.bg)
+                .border(1.0, t.hairline())
+                .on_drag(|s: &mut StudioState, d: &mut Drag, _| {
+                    let u = d.x / d.w.max(1.0);
+                    let v = d.y / d.h.max(1.0);
+                    s.drag_curve_canvas(d.phase, d.cancelled(), u, v, d.w, d.h);
+                })
+                .shape(shape),
+        )
+}
+
 fn transport_bar(s: &StudioState) -> El {
+    let t = &s.theme;
     let time_s = s.current_sample().seconds();
     let total_s = s.graph.scene.duration;
     let timecode = format!(
-        "Frame {:>5} / {}   ·   {:.3}s / {:.2}s",
+        "{:>5} / {}   ·   {:.3}s / {:.2}s",
         s.frame,
         s.total_frames.saturating_sub(1),
         time_s,
         total_s
     );
-
-    // 24 clickable timeline segments for direct visual scrubbing
-    let segments = 24u64;
-    let active_seg = if s.total_frames <= 1 {
-        0
+    let frac = if s.total_frames <= 1 {
+        0.0
     } else {
-        (s.frame * (segments - 1)) / (s.total_frames - 1)
+        (s.frame as f32 / (s.total_frames - 1) as f32).clamp(0.0, 1.0)
     };
-    let mut scrubber = row().key("scrubber").grow(1.0).h(14.0).gap(2.0).center_y();
-    for seg in 0..segments {
-        let target_frame = if s.total_frames <= 1 {
-            0
-        } else {
-            (seg * (s.total_frames - 1)) / (segments - 1)
-        };
-        let passed = seg <= active_seg;
-        scrubber = scrubber.child(
-            el().key(format!("seg-{seg}"))
-                .grow(1.0)
-                .h(if seg == active_seg { 12.0 } else { 7.0 })
-                .radius(2.0)
-                .fill(if seg == active_seg {
-                    hex(ACCENT_GOLD)
-                } else if passed {
-                    hex(ACCENT_CYAN)
-                } else {
-                    hex(BG_CARD)
-                })
-                .on_press(move |s: &mut StudioState| {
-                    s.playing = false;
-                    s.set_frame(target_frame);
-                }),
+
+    let play_btn = row()
+        .key("btn-play")
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .items_center()
+        .justify_center()
+        .fill(t.accent)
+        .hover_brightness(1.12)
+        .press_brightness(0.90)
+        .on_press(|s: &mut StudioState| s.playing = !s.playing)
+        .child(
+            text(if s.playing { "||" } else { "▶" })
+                .font(TS_BTN)
+                .color(accent_fg(t)),
         );
-    }
+
+    let timeline = continuous_slider_phase(
+        t,
+        "timeline-scrubber",
+        frac,
+        |s: &mut StudioState, f: f32, _| {
+            s.set_frame_normalized(f);
+        },
+    )
+    .grow(1.0);
 
     row()
         .key("transport-bar")
         .w_full()
-        .h(48.0)
+        .h(52.0)
         .px(14.0)
-        .gap(12.0)
+        .gap(14.0)
         .center_y()
-        .fill(hex(BG_PANEL))
-        .border_sides([1.0, 0.0, 0.0, 0.0], hex(BORDER_SUBTLE))
+        .fill(t.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline())
         .child(
             row()
                 .key("transport-btns")
                 .center_y()
-                .gap(6.0)
-                .child(action_button("btn-home", "|<", false, |s| {
+                .gap(4.0)
+                .child(ghost_pill(t, "btn-home", "|<", false, |s| {
                     s.playing = false;
                     s.set_frame(0);
                 }))
-                .child(action_button("btn-prev30", "-30", false, |s| {
-                    s.step_frame(-30)
+                .child(ghost_pill(t, "btn-prev30", "-30", false, |s| {
+                    s.step_frame(-30);
                 }))
-                .child(action_button("btn-prev", "<", false, |s| s.step_frame(-1)))
-                .child(action_button(
-                    "btn-play",
-                    if s.playing { "Pause" } else { "Play" },
-                    s.playing,
-                    |s| s.playing = !s.playing,
-                ))
-                .child(action_button("btn-next", ">", false, |s| s.step_frame(1)))
-                .child(action_button("btn-next30", "+30", false, |s| {
-                    s.step_frame(30)
+                .child(ghost_pill(t, "btn-prev", "<", false, |s| {
+                    s.step_frame(-1);
                 }))
-                .child(action_button("btn-loop", "Loop", s.looping, |s| {
+                .child(play_btn)
+                .child(ghost_pill(t, "btn-next", ">", false, |s| {
+                    s.step_frame(1);
+                }))
+                .child(ghost_pill(t, "btn-next30", "+30", false, |s| {
+                    s.step_frame(30);
+                }))
+                .child(ghost_pill(t, "btn-loop", "Loop", s.looping, |s| {
                     s.looping = !s.looping;
                 })),
         )
-        .child(scrubber)
-        .child(spacer().w(4.0))
+        .child(timeline)
         .child(
             text(timecode)
                 .key("timecode")
                 .font(TS_MONO)
-                .color(hex(TEXT_PRIMARY)),
+                .color(t.subtext),
         )
 }
 
-fn info_card(title: &str, body: &str) -> El {
-    col()
-        .key(format!("info-{title}"))
-        .w_full()
-        .padding(8.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(hex(BG_CARD))
-        .border(1.0, hex(BORDER_SUBTLE))
-        .child(
-            text(title.to_string())
-                .font(TS_MICRO)
-                .color(hex(TEXT_MUTED)),
-        )
-        .child(
-            text(body.to_string())
-                .font(TS_BODY)
-                .color(hex(TEXT_PRIMARY)),
-        )
-}
-
-fn action_button(
-    key_id: &'static str,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&mut StudioState) + 'static,
+fn continuous_slider_phase(
+    t: &StudioTheme,
+    key: &str,
+    frac: f32,
+    on_change: impl Fn(&mut StudioState, f32, Phase) + 'static,
 ) -> El {
-    el().key(key_id)
-        .px(9.0)
-        .py(4.0)
-        .radius(5.0)
-        .fill(if active {
-            hex(ACCENT_CYAN).alpha(0.22)
-        } else {
-            hex(BG_CARD)
+    let frac = frac.clamp(0.0, 1.0);
+    let mut track = row().key("track").w_full().h(4.0).radius(2.0).center_y();
+    if frac > 0.002 {
+        track = track.child(
+            el().key("fill")
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.accent)
+                .grow(frac),
+        );
+    }
+    track = track.child(
+        el().key("thumb")
+            .size(12.0, 12.0)
+            .radius(6.0)
+            .fill(t.accent)
+            .border(2.0, t.surface),
+    );
+    if 1.0 - frac > 0.002 {
+        track = track.child(
+            el().key("rem")
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.track_bg())
+                .grow(1.0 - frac),
+        );
+    }
+
+    el().key(key.to_string())
+        .w_full()
+        .h(20.0)
+        .center_y()
+        .on_drag(move |s: &mut StudioState, d: &mut Drag, _| {
+            if d.phase == Phase::Up && d.cancelled() {
+                return;
+            }
+            let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            on_change(s, f, d.phase);
         })
-        .border(
-            1.0,
-            if active {
-                hex(ACCENT_CYAN).alpha(0.65)
-            } else {
-                hex(BORDER_SUBTLE)
-            },
-        )
-        .on_press(on_click)
-        .child(text(label).font(TS_LABEL).color(if active {
-            hex(ACCENT_CYAN)
+        .child(track)
+}
+
+fn kv_section(t: &StudioTheme, title: &str, body_text: &str) -> El {
+    col()
+        .key(format!("sec-{title}"))
+        .w_full()
+        .gap(4.0)
+        .child(text(title.to_string()).font(TS_SECTION).color(t.muted))
+        .child(text(body_text.to_string()).font(TS_MONO).color(t.subtext))
+}
+
+fn h_divider(t: &StudioTheme) -> El {
+    el().w_full().h(1.0).fill(t.hairline())
+}
+
+fn v_divider(t: &StudioTheme, h: f32) -> El {
+    el().w(1.0).h(h).fill(t.hairline())
+}
+
+fn ghost_pill(
+    t: &StudioTheme,
+    key: &str,
+    label: &str,
+    active: bool,
+    on_click: fn(&mut StudioState),
+) -> El {
+    el().key(key.to_string())
+        .px(8.0)
+        .py(4.0)
+        .radius(8.0)
+        .fill(if active {
+            t.accent.alpha(0.14)
         } else {
-            hex(TEXT_PRIMARY)
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            t.accent.alpha(0.22)
+        } else {
+            t.hover_bg()
+        })
+        .on_press(on_click)
+        .child(text(label.to_string()).font(TS_BTN).color(if active {
+            t.accent
+        } else {
+            t.subtext
         }))
 }
 
-fn stepper_btn(
-    key_id: &'static str,
-    label: &'static str,
+fn mini_step(
+    t: &StudioTheme,
+    key: &str,
+    label: &str,
     on_click: impl Fn(&mut StudioState) + 'static,
 ) -> El {
-    el().key(key_id)
-        .w(22.0)
-        .h(20.0)
-        .center()
-        .radius(4.0)
-        .fill(hex(BG_PANEL))
-        .border(1.0, hex(BORDER_SUBTLE))
+    row()
+        .key(key.to_string())
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .items_center()
+        .justify_center()
+        .fill(t.elevated)
+        .hover_fill(t.overlay)
         .on_press(on_click)
-        .child(text(label).font(TS_MONO).color(hex(TEXT_PRIMARY)))
+        .child(text(label.to_string()).font(TS_MONO).color(t.text))
 }
