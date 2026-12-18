@@ -1,56 +1,58 @@
 # Sheaf
 
-A pass-based WGSL render-graph compositor and mathematical visualization engine in Rust (`wgpu` + `naga`), with a native Obsidian-styled compositor UI (`sheaf-studio`) and one-way Python procedural scripting (`python/sheaf.py`).
+A pass-based WGSL render-graph compositor and mathematical visualization engine in Rust (`wgpu` + `naga`), with a native Obsidian-styled compositor UI (`sheaf-studio`), synchronized audio/FFT pipelines, cached Typst mathematics, and one-way Python procedural scripting (`python/sheaf.py`).
 
 <p align="center">
-  <img src="docs/previews/kerr_singularity.png" alt="Kerr Singularity — 4x RGSS curved null-geodesic accretion disk with cascaded HDR bloom and Panavision anamorphic streaks" width="900">
+  <img src="docs/previews/harmonic_explainer.png" alt="Harmonic Geometry Explainer — Audio-reactive FFT waves, Helmholtz eigenmodes, and RK4 Duffing Hamiltonian phase space with Typst equations" width="900">
 </p>
 
 ## Why Sheaf?
 
-Instead of compiling micro-nodes into generated shaders, every node in a Sheaf graph is a coarse GPU pass—hand-written WGSL, rasterized Unicode math text, PNG overlays, cross-frame feedback buffers, timeline/stateful `Switch` branches, or linear-HDR composites—wired together by lifetime-aliased `Rgba16Float` textures.
+Instead of compiling micro-nodes into generated shaders, every node in a Sheaf graph is a coarse GPU pass—hand-written WGSL, cached `typst` math typeset layers, kinetic Unicode text (`fontdue`), PNG overlays, cross-frame `Feedback` buffers, timeline/stateful `Switch` branches, or linear-HDR composites—wired together by lifetime-aliased `Rgba16Float` textures.
 
-- **Two-Domain Animation System (`sheaf-graph`)** — Blender-style monotonic 2D cubic Bézier `FCurve`s (with Fritsch–Carlson `Auto`, `Vector`, `Aligned`, `Free`, `EaseIn`/`Out`/`InOut` handles and `Bezier`/`Linear`/`Hold` interpolation) alongside dense `SampledTrack` LUTs from Python solvers.
-- **One-Way Python Scripting + `.tracks.json` Sidecars ([`python/sheaf.py`](python/sheaf.py))** — Author RK4 ODE integrators, parametric curves, and graph-level conditionals (`scene.py -> IR`), while GUI curve edits persist cleanly in `<scene>.tracks.json` without rewriting source code.
-- **Zero-Boilerplate Naga Reflection** — `sheaf-engine` parses `.wgsl` files directly via `naga` to inspect bindings, exact uniform byte offsets, and `// @default(...)` / `// @range(...)` metadata.
-- **Lifetime-Aliased `Rgba16Float` Pool** — 3-color DFS validation (`compile`) prunes dead passes, checks cross-frame feedback and `Switch` branch lifetimes, and aliases GPU render targets across non-overlapping `last_use_pass` ranges.
-- **Native Zero-Copy Studio (`sheaf-studio`)** — Built on `anomalyco/rune` in the Obsidian aesthetic, sharing Rune's `wgpu::Device`/`Queue` directly with `RenderEngine` for pass isolation (`--node`), live Naga uniform keyframing (`◆`), collapsible Dopesheet, GPU `Shape` F-Curve Graph Editor, undo/redo, and `Timeline`/`Stateful` mode switching.
-- **Fast CLI & Video Export (`sheaf-cli`)** — Validates graphs on CPU, inspects animated signals (`signals`, `sample`), renders stills/sequences, hot-watches edits, and streams ACES-tonemapped `Rgba8UnormSrgb` frames directly over a bounded pipe to FFmpeg (`h264_nvenc` or `libx264`).
+- **Two-Domain Animation System (`sheaf-graph`)** — Blender-style monotonic 2D cubic Bézier `FCurve`s (with Fritsch–Carlson `Auto`, `Vector`, `Aligned`, `Free`, `EaseIn`/`Out`/`InOut` handles and `Bezier`/`Linear`/`Hold` interpolation) alongside dense `SampledTrack` LUTs from Python ODE solvers and audio FFT analysis.
+- **Audio & Live FFT Pipeline (`sheaf-engine`, `sheaf-studio`)** — Attach stereo audio clips for synchronized studio playback (`rune::AudioOutput`), extract deterministic FFT band/RMS/onset tracks (`audio_band`, `audio_rms`, `audio_onsets`), sample the built-in `256×2` `Rgba16Float` `audio_fft` texture directly inside WGSL shaders, mux AAC audio into exported MP4s, or toggle `Stateful` live input (`Mic` + OS device cycling via `rune::list_audio_input_devices`).
+- **Cached Typst Math & Kinetic Native Text** — Author crisp Typst equations (`scene.typst`) cached by `blake3` hash with feathered wipe reveals, alongside fast per-frame `fontdue` Unicode HUD templates (`{time}`, `{frame}`, `{track:.2}`) for real-time telemetry and VJ performance.
+- **One-Way Python Scripting + `.tracks.json` Sidecars ([`python/sheaf.py`](python/sheaf.py))** — Author RK4 ODE integrators, audio feature extractors, parametric curves, and graph-level conditionals (`scene.py -> IR`), while GUI edits persist cleanly in `<scene>.tracks.json` and `<scene>.layout`.
+- **Zero-Boilerplate Naga Reflection & Lifetime-Aliased `Rgba16Float` Pool** — `sheaf-engine` parses `.wgsl` files via `naga` for uniform byte offsets and `// @default(...)` / `// @range(...)` metadata; 3-color DFS `validate::compile` prunes dead passes, validates cross-frame `Feedback` + `Switch` lifetimes, and aliases transient GPU textures across non-overlapping `last_use_pass` ranges.
+- **Native Zero-Copy Studio (`sheaf-studio`)** — Built on `anomalyco/rune` in the Obsidian aesthetic, sharing Rune's `wgpu::Device`/`Queue` directly with `RenderEngine` for intermediate pass inspection (`--node`), interactive `Graph` DAG wire view (`--drawer graph` with active `Switch` highlighting & `Feedback` loops), `1×`/`½×` half-res preview scrubbing (`H` / `--scale 0.5`), Dopesheet with audio waveform peaks, GPU `Shape` F-Curve Editor, unified Shader/Typst/Text/Composite keyframing (`◆`), and undo/redo.
+- **Fast CLI & Video Export (`sheaf-cli`)** — Validates graphs on CPU, inspects animated signals (`signals`, `sample`, `audio-analyze`), renders stills/sequences, hot-watches edits, and streams ACES-tonemapped frames to FFmpeg (`h264_nvenc` or `libx264`, with automatic AAC mixdown).
 
 ## Workspace Structure
 
 Dependencies flow strictly downward (see [ARCHITECTURE.md](ARCHITECTURE.md) for the full design):
 
-- `crates/sheaf-graph` — Pure CPU core: rational `FrameRate`/`Sample` time math, `FCurve` / `SampledTrack` tracks, IR (`ExecutionMode`, `NodeKind::Switch`), cycle/dead-node/lifetime compiler, and bidirectional `.sheaf` parser/formatter.
-- `crates/sheaf-engine` — Headless `wgpu` + `naga` execution engine, texture pool allocator, unified `.sheaf`/`.json`/`.py` + `.tracks.json` loader, `fontdue` Unicode math rasterizer, and MP4 streamer.
-- `crates/sheaf-cli` — Developer & agent CLI (`init`, `validate`, `fmt`, `inspect`, `signals`, `sample`, `render-frame`, `render-range`, `watch`, `export`, `adapters`).
-- `crates/sheaf-studio` — Native Rune GPU compositor workstation with Dopesheet, GPU F-Curve Graph Editor, theme syncing, and headless `--snap` renderer.
-- `python/sheaf.py` — Stdlib-only Python SDK compiling procedural scenes & ODE tracks directly to Sheaf IR.
+- `crates/sheaf-graph` — Pure CPU core: rational `FrameRate`/`Sample` time math, `FCurve` / `SampledTrack` tracks, IR (`ExecutionMode`, `NodeKind::Switch`, `NodeKind::Typst`, `AudioClip`), cycle/dead-node/lifetime compiler, and bidirectional `.sheaf` parser/formatter.
+- `crates/sheaf-engine` — Headless `wgpu` + `naga` execution engine, texture pool allocator, audio mixer & radix-2 FFT analyzer, `fontdue` Unicode kinetic text + cached `typst` rasterizer, and MP4 + AAC streamer.
+- `crates/sheaf-cli` — Developer & agent CLI (`init`, `validate`, `fmt`, `inspect`, `signals`, `sample`, `audio-analyze`, `render-frame`, `render-range`, `watch`, `export`, `adapters`).
+- `crates/sheaf-studio` — Native Rune GPU compositor workstation with Pass Graph drawer, half-res preview (`1×`/`½×`), Dopesheet + waveform lane, GPU F-Curve Editor, live Mic device selector, and headless `--snap` renderer.
+- `python/sheaf.py` — Stdlib-only Python SDK compiling procedural scenes, audio feature tracks, & ODE solvers directly to Sheaf IR.
 
 ## Quick Start
 
-Inside the Nix dev shell (or a local Rust toolchain with Vulkan + `ffmpeg`):
+Inside the Nix dev shell (or a local Rust toolchain with Vulkan, `typst`, and `ffmpeg`):
 
 ```bash
 nix develop
 
-# Validate a scene graph (.sheaf, .json, or .py), WGSL bindings, wires, and glyphs
-cargo run -p sheaf-cli -- validate examples/kerr_singularity/scene.py
+# Validate a multi-act explainer graph (WGSL bindings, Switch/Feedback, Typst math, audio)
+cargo run -p sheaf-cli -- validate examples/harmonic_explainer/scene.py
 
-# Inspect & sparkline-sample animation tracks on CPU
-cargo run -p sheaf-cli -- signals examples/kerr_singularity/scene.py
-cargo run -p sheaf-cli -- sample examples/kerr_singularity/scene.py flare_pulse
+# Inspect & sparkline-sample animation/ODE/FFT tracks on CPU
+cargo run -p sheaf-cli -- signals examples/harmonic_explainer/scene.py
+cargo run -p sheaf-cli -- sample examples/harmonic_explainer/scene.py osc_q
 
 # Render a still frame to PNG on GPU
 cargo run -p sheaf-cli -- render-frame examples/kerr_singularity/scene.py \
   --frame 210 --output out/kerr_210.png
 
-# Export 1080p60 MP4 (supports --encoder nvenc or libx264)
-cargo run -p sheaf-cli -- export examples/kerr_singularity/scene.py \
-  --encoder nvenc --quality 14 --output out/kerr_singularity.mp4
+# Export synchronized 720p60 MP4 with AAC soundtrack (supports --encoder nvenc or libx264)
+cargo run -p sheaf-cli -- export examples/harmonic_explainer/scene.py \
+  --encoder nvenc --quality 16 --output out/harmonic_explainer.mp4
 
-# Launch the interactive Obsidian Rune studio (F-Curve editor open)
-cargo run -p sheaf-studio -- examples/kerr_singularity/scene.py --drawer curve
+# Launch Obsidian Rune studio with interactive Pass Graph & optional half-res preview (`H`)
+cargo run -p sheaf-studio -- examples/harmonic_explainer/scene.py --drawer graph
+cargo run -p sheaf-studio -- examples/kerr_singularity/scene.py --drawer graph --scale 0.5
 ```
 
 Or scaffold a new `.sheaf` project:
@@ -64,12 +66,14 @@ cargo run -p sheaf-cli -- watch my_visual/scene.sheaf --output out/preview.png
 
 | Preview | Scene | Highlights |
 | :--- | :--- | :--- |
+| ![Harmonic Explainer](docs/previews/harmonic_explainer.png) | [`examples/harmonic_explainer/`](examples/harmonic_explainer/scene.py) | 14-pass 3-act synthesis: FFT audio waves, Helmholtz Chladni eigenmodes, RK4 Moon–Holmes Duffing phase space, `Switch`, `Feedback` trails, `Typst`, kinetic HUD, & muxed AAC MP4 |
+| ![Sonic Typst](docs/previews/sonic_typst.png) | [`examples/sonic_typst/`](examples/sonic_typst/scene.py) | 8-pass audio-reactive spectral ring (`audio_fft`), glowing Typst Plancherel theorem before bloom, and live HUD metrics |
+| ![Sheaf Studio](docs/previews/sheaf_studio.png) | [`sheaf-studio`](crates/sheaf-studio/src/ui.rs) | Obsidian workstation showing 14-pass interactive DAG wires (`Switch` active vs pruned + `Feedback` return arc), Inspector keyframing across `Composite`/`Typst`, and live viewport |
 | ![Kerr Singularity](docs/previews/kerr_singularity.png) | [`examples/kerr_singularity/`](examples/kerr_singularity/scene.py) | 9-pass 4× RGSS curved null-geodesic black hole, RK4 coronal flare LUT, cascaded bloom & Panavision anamorphic streaks |
-| ![Sheaf Studio](docs/previews/sheaf_studio.png) | [`sheaf-studio`](crates/sheaf-studio/src/ui.rs) | Obsidian workstation UI isolating `kerr` with live Naga uniform sliders, vector keyframe diamonds, and GPU F-Curve Editor |
 | ![Hopf Fibration](docs/previews/hopf_fibration.png) | [`examples/hopf_fibration/`](examples/hopf_fibration/hopf.sheaf) | 4× RGSS cone-traced volumetric Hopf bundle (`68` linked fibers) + `pdflatex` equations |
 | ![Algebraic Topology](docs/previews/algebraic_topology.png) | [`examples/algebraic_topology/`](examples/algebraic_topology/homology.sheaf) | 17-pass differential/algebraic topology explainer (`S¹ → T²` cup product & homology) |
 
-Also check [`examples/procedural_switch/`](examples/procedural_switch/scene.py) for a Python-scripted `NodeKind::Switch` + RK4 damped pendulum demo and [`examples/wave_interference/`](examples/wave_interference/wave.sheaf) for a compact `.sheaf` DSL pipeline.
+Also check [`examples/procedural_switch/`](examples/procedural_switch/scene.py) for a compact Python `NodeKind::Switch` + RK4 damped pendulum demo and [`examples/wave_interference/`](examples/wave_interference/wave.sheaf) for a standalone `.sheaf` DSL pipeline.
 
 ## Assets & License Notes
 
