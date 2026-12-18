@@ -3,10 +3,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use sheaf_engine::{
     Backend, CaptureSlot, ExportOptions, GpuOptions, ReflectedShader, RenderEngine,
-    VideoEncoderKind, create_headless, enumerate_adapters, export_mp4, load_graph, read_rgba8,
-    reflect_wgsl, track_store_path, validate_shader_wires, validate_text_glyphs, write_png,
+    VideoEncoderKind, create_headless, decode_audio_file, enumerate_adapters, export_mp4,
+    extract_band_track, extract_onset_track, extract_rms_track, load_graph, read_rgba8,
+    reflect_wgsl, render_typst_rgba, track_store_path, validate_shader_wires,
+    validate_text_glyphs_with_font, write_png,
 };
-use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, TrackKind, dsl, validate};
+use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, Track, TrackKind, dsl, validate};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -106,6 +108,14 @@ enum Command {
     Sample {
         scene: PathBuf,
         track: String,
+        #[arg(long, default_value_t = 16)]
+        steps: usize,
+    },
+    /// Analyze an audio clip on CPU and print FFT band / RMS / onset sparklines.
+    AudioAnalyze {
+        path: PathBuf,
+        #[arg(long, default_value_t = 60.0)]
+        fps: f64,
         #[arg(long, default_value_t = 16)]
         steps: usize,
     },
@@ -228,6 +238,7 @@ fn main() -> Result<()> {
             track,
             steps,
         } => cmd_sample(&scene, &track, steps),
+        Command::AudioAnalyze { path, fps, steps } => cmd_audio_analyze(&path, fps, steps),
         Command::RenderFrame {
             scene,
             frame,
@@ -408,6 +419,16 @@ fn validate_scene_cpu(
     let compiled = validate::compile(&graph, target.as_ref()).context("compile render graph")?;
     let base_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
 
+    for clip in &graph.audio {
+        let full = base_dir.join(&clip.path);
+        ensure!(
+            full.is_file(),
+            "audio clip `{}` (`{}`) does not exist",
+            clip.id,
+            full.display()
+        );
+    }
+
     let mut shaders = Vec::new();
     for pass in &compiled.passes {
         let gnode = &graph.nodes[pass.node_index];
@@ -430,9 +451,14 @@ fn validate_scene_cpu(
                     reflected,
                 });
             }
-            NodeKind::Text { content, .. } => {
-                validate_text_glyphs(content)
+            NodeKind::Text { content, font, .. } => {
+                let font_path = font.as_ref().map(|f| base_dir.join(f));
+                validate_text_glyphs_with_font(content, font_path.as_deref())
                     .with_context(|| format!("validate text glyphs for node `{}`", gnode.id))?;
+            }
+            NodeKind::Typst { source, ppi, .. } => {
+                render_typst_rgba(source, *ppi)
+                    .with_context(|| format!("compile typst node `{}`", gnode.id))?;
             }
             NodeKind::Overlay { path, .. } => {
                 let full_path = base_dir.join(path);
@@ -493,6 +519,10 @@ fn cmd_inspect(scene_path: &Path, node: Option<&str>, as_json: bool) -> Result<(
             NodeKind::Text { content, .. } => {
                 let preview = content.replace('\n', " ");
                 format!("text(\"{preview}\")")
+            }
+            NodeKind::Typst { source, ppi, .. } => {
+                let preview = source.replace('\n', " ");
+                format!("typst(\"{preview}\", {ppi}ppi)")
             }
             NodeKind::Overlay { path, .. } => format!("overlay({path})"),
             NodeKind::Feedback { source, init } => match init {
@@ -611,16 +641,8 @@ fn cmd_signals(scene_path: &Path, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_sample(scene_path: &Path, track_name: &str, steps: usize) -> Result<()> {
-    let graph = load_graph(scene_path)?;
-    let track = graph
-        .tracks
-        .values()
-        .find(|t| t.id.0 == track_name)
-        .with_context(|| format!("track `{track_name}` not found in {}", scene_path.display()))?;
-
+fn track_sparkline(track: &Track, dur: f64, steps: usize) -> (String, f32, f32, Vec<(f64, f32)>) {
     let steps = steps.max(2);
-    let dur = graph.scene.duration;
     let mut samples = Vec::with_capacity(steps);
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
@@ -644,7 +666,18 @@ fn cmd_sample(scene_path: &Path, track_name: &str, steps: usize) -> Result<()> {
             BARS[idx.min(7)]
         })
         .collect();
+    (sparkline, lo, hi, samples)
+}
 
+fn cmd_sample(scene_path: &Path, track_name: &str, steps: usize) -> Result<()> {
+    let graph = load_graph(scene_path)?;
+    let track = graph
+        .tracks
+        .values()
+        .find(|t| t.id.0 == track_name)
+        .with_context(|| format!("track `{track_name}` not found in {}", scene_path.display()))?;
+
+    let (sparkline, lo, hi, samples) = track_sparkline(track, graph.scene.duration, steps);
     println!(
         "Track `{}` ({}): {}  [{:.4}..{:.4}]",
         track.id.0,
@@ -658,6 +691,34 @@ fn cmd_sample(scene_path: &Path, track_name: &str, steps: usize) -> Result<()> {
     );
     for (t, v) in &samples {
         println!("  t={t:>7.3}s  val={v:>10.5}");
+    }
+    Ok(())
+}
+
+fn cmd_audio_analyze(path: &Path, fps: f64, steps: usize) -> Result<()> {
+    let decoded = decode_audio_file(path)?;
+    let duration = (decoded.mono.len() as f64 / f64::from(decoded.sample_rate)).max(0.1);
+    println!(
+        "Audio `{}`: {} Hz · {}ch · {:.2}s",
+        path.display(),
+        decoded.sample_rate,
+        decoded.channels,
+        duration
+    );
+
+    let tracks = [
+        extract_band_track("bass", &decoded, 20.0, 160.0, fps, duration, 0.012, 0.14),
+        extract_band_track("mids", &decoded, 250.0, 2000.0, fps, duration, 0.012, 0.14),
+        extract_band_track(
+            "highs", &decoded, 4000.0, 14000.0, fps, duration, 0.008, 0.10,
+        ),
+        extract_rms_track("rms", &decoded, fps, duration, 0.015, 0.14),
+        extract_onset_track("onset", &decoded, fps, duration),
+    ];
+
+    for tr in &tracks {
+        let (spark, lo, hi, _) = track_sparkline(tr, duration, steps);
+        println!("  {:<8} {}  [{:.3}..{:.3}]", tr.id.0, spark, lo, hi);
     }
     Ok(())
 }
@@ -831,9 +892,17 @@ fn try_watch_render(
     if tracks_path.exists() {
         paths.push(tracks_path);
     }
+    for clip in &graph.audio {
+        paths.push(base_dir.join(&clip.path));
+    }
     for node in &graph.nodes {
         match &node.kind {
             NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
+                paths.push(base_dir.join(path));
+            }
+            NodeKind::Text {
+                font: Some(path), ..
+            } => {
                 paths.push(base_dir.join(path));
             }
             _ => {}

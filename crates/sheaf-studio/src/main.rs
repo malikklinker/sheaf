@@ -4,6 +4,7 @@
 //! complete studio screenshot (UI chrome + zero-copy `sheaf-engine` viewport)
 //! headlessly when `--snap <path.png>` is supplied.
 
+mod audio_rt;
 mod compositor;
 mod state;
 mod theme;
@@ -47,15 +48,20 @@ struct Args {
     /// Obsidian palette preset (`desktop`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
     #[arg(long, default_value = "desktop")]
     theme: String,
-    /// Bottom animation drawer (`collapsed`, `dopesheet`, `curve`).
+    /// Bottom studio drawer (`collapsed`, `graph`, `dopesheet`, `curve`).
     #[arg(long)]
     drawer: Option<String>,
+    /// Preview resolution scale factor (`0.25..=1.0`, e.g. `0.5` for half-res preview).
+    #[arg(long)]
+    scale: Option<f32>,
 }
 
 fn on_poll(s: &mut StudioState, dt: f64, _: &mut Tx) -> bool {
     let advanced = s.advance(dt);
     let reloaded = s.check_hot_reload();
-    advanced || reloaded
+    let live_audio = s.poll_live_audio();
+    s.sync_audio_playback();
+    advanced || reloaded || live_audio
 }
 
 fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
@@ -89,6 +95,10 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
         Key::Text(t) if t.eq_ignore_ascii_case("k") => s.add_key_at_playhead(),
         Key::Tab => {
             s.drawer_mode = s.drawer_mode.next();
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("h") => {
+            s.toggle_preview_scale();
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
@@ -171,6 +181,7 @@ fn main() -> Result<()> {
         args.node.map(NodeId),
         Some(&args.theme),
         args.drawer.as_deref(),
+        args.scale,
     )
     .context("load scene into sheaf-studio")?;
 

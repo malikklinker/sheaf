@@ -11,7 +11,8 @@
 
 use crate::curve::{CurveKey, FCurve, HandleMode, Interp, Track, TrackId, TrackKind};
 use crate::ir::{
-    BlendMode, CompositeLayer, ExecutionMode, Graph, Node, NodeId, NodeKind, SceneConfig, Span,
+    AudioClip, BlendMode, CompositeLayer, ExecutionMode, Graph, Node, NodeId, NodeKind,
+    SceneConfig, Span, TextAlign,
 };
 use crate::param::{Easing, Keyframe, ParamExpr, ParamValue};
 use crate::time::FrameRate;
@@ -365,6 +366,7 @@ struct Parser {
     idx: usize,
     tracks: BTreeMap<TrackId, Track>,
     signals: HashMap<String, ParamExpr>,
+    audio: Vec<AudioClip>,
     nodes: Vec<Node>,
     node_names: HashMap<String, ()>,
     pending_feedback_refs: Vec<(String, Span)>,
@@ -377,6 +379,7 @@ impl Parser {
             idx: 0,
             tracks: BTreeMap::new(),
             signals: HashMap::new(),
+            audio: Vec::new(),
             nodes: Vec::new(),
             node_names: HashMap::new(),
             pending_feedback_refs: Vec::new(),
@@ -476,7 +479,16 @@ impl Parser {
             if matches!(self.cur().kind, TokenKind::Eof) {
                 break;
             }
-            self.parse_assignment()?;
+            if matches!(&self.cur().kind, TokenKind::Ident(s) if s == "audio")
+                && matches!(self.peek_kind(1), Some(TokenKind::LParen))
+            {
+                self.bump();
+                let clip_id = format!("audio_{}", self.audio.len());
+                let clip = self.parse_audio(clip_id)?;
+                self.audio.push(clip);
+            } else {
+                self.parse_assignment()?;
+            }
         }
 
         for (name, span) in &self.pending_feedback_refs {
@@ -496,6 +508,7 @@ impl Parser {
         Ok(Graph {
             scene,
             tracks: self.tracks,
+            audio: self.audio,
             nodes: self.nodes,
             output,
         })
@@ -634,8 +647,16 @@ impl Parser {
                 let kind = self.parse_composite()?;
                 self.register_node(name, kind, span)?;
             }
+            "audio" => {
+                let clip = self.parse_audio(name)?;
+                self.audio.push(clip);
+            }
             "text" => {
                 let kind = self.parse_text()?;
+                self.register_node(name, kind, span)?;
+            }
+            "typst" => {
+                let kind = self.parse_typst()?;
                 self.register_node(name, kind, span)?;
             }
             "overlay" => {
@@ -654,7 +675,7 @@ impl Parser {
                 return Err(DslError::new(
                     ctor_span,
                     format!(
-                        "unknown constructor `{other}`; expected `anim`, `keyframes`, `curve`, `shader`, `composite`, `text`, `overlay`, `feedback`, or `switch`"
+                        "unknown constructor `{other}`; expected `anim`, `keyframes`, `curve`, `audio`, `shader`, `composite`, `text`, `typst`, `overlay`, `feedback`, or `switch`"
                     ),
                 ));
             }
@@ -1064,6 +1085,9 @@ impl Parser {
         let mut pos = ParamExpr::Const(ParamValue::Vec2([0.05, 0.05]));
         let mut color = ParamExpr::Const(ParamValue::Vec4([1.0, 1.0, 1.0, 1.0]));
         let mut opacity = ParamExpr::Const(ParamValue::Float(1.0));
+        let mut align = TextAlign::Left;
+        let mut reveal = ParamExpr::Const(ParamValue::Float(1.0));
+        let mut font = None;
 
         loop {
             self.skip_newlines();
@@ -1077,17 +1101,27 @@ impl Parser {
                     }
                     let (key, key_span) = self.take_ident()?;
                     self.expect_kind(TokenKind::Colon, "`:`")?;
-                    let val = self.parse_param_expr_value()?;
                     match key.as_str() {
-                        "size" => size = val,
-                        "pos" => pos = val,
-                        "color" => color = val,
-                        "opacity" => opacity = val,
-                        other => {
-                            return Err(DslError::new(
-                                key_span,
-                                format!("unknown text(...) argument `{other}`"),
-                            ));
+                        "align" => align = self.parse_text_align()?,
+                        "font" => {
+                            let (f, _) = self.take_string()?;
+                            font = Some(f);
+                        }
+                        _ => {
+                            let val = self.parse_param_expr_value()?;
+                            match key.as_str() {
+                                "size" => size = val,
+                                "pos" => pos = val,
+                                "color" => color = val,
+                                "opacity" => opacity = val,
+                                "reveal" => reveal = val,
+                                other => {
+                                    return Err(DslError::new(
+                                        key_span,
+                                        format!("unknown text(...) argument `{other}`"),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1110,6 +1144,169 @@ impl Parser {
             pos,
             color,
             opacity,
+            align,
+            reveal,
+            font,
+        })
+    }
+
+    fn parse_typst(&mut self) -> Result<NodeKind, DslError> {
+        self.expect_kind(TokenKind::LParen, "`(`")?;
+        self.skip_newlines();
+        let (source, _) = self.take_string()?;
+        let mut ppi = 288.0_f32;
+        let mut pos = ParamExpr::Const(ParamValue::Vec2([0.5, 0.5]));
+        let mut scale = ParamExpr::Const(ParamValue::Float(1.0));
+        let mut opacity = ParamExpr::Const(ParamValue::Float(1.0));
+        let mut align = TextAlign::Left;
+        let mut reveal = ParamExpr::Const(ParamValue::Float(1.0));
+
+        loop {
+            self.skip_newlines();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                    self.skip_newlines();
+                    if matches!(self.cur().kind, TokenKind::RParen) {
+                        self.bump();
+                        break;
+                    }
+                    let (key, key_span) = self.take_ident()?;
+                    self.expect_kind(TokenKind::Colon, "`:`")?;
+                    match key.as_str() {
+                        "align" => align = self.parse_text_align()?,
+                        "ppi" => {
+                            let val = self.parse_param_value()?;
+                            ppi = match val {
+                                ParamValue::Float(f) => f,
+                                ParamValue::Int(i) => i as f32,
+                                _ => {
+                                    return Err(DslError::new(
+                                        key_span,
+                                        "expected numeric `ppi` in typst(...)",
+                                    ));
+                                }
+                            };
+                        }
+                        _ => {
+                            let val = self.parse_param_expr_value()?;
+                            match key.as_str() {
+                                "pos" => pos = val,
+                                "scale" => scale = val,
+                                "opacity" => opacity = val,
+                                "reveal" => reveal = val,
+                                other => {
+                                    return Err(DslError::new(
+                                        key_span,
+                                        format!("unknown typst(...) argument `{other}`"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    return Err(DslError::new(
+                        self.cur().span,
+                        "expected `,` or `)` in typst(...) call",
+                    ));
+                }
+            }
+        }
+
+        Ok(NodeKind::Typst {
+            source,
+            ppi,
+            pos,
+            scale,
+            opacity,
+            align,
+            reveal,
+        })
+    }
+
+    fn parse_text_align(&mut self) -> Result<TextAlign, DslError> {
+        let (name, span) = self.take_ident()?;
+        TextAlign::parse_name(&name).ok_or_else(|| {
+            DslError::new(
+                span,
+                format!("unknown align `{name}`; expected `left`, `center`, or `right`"),
+            )
+        })
+    }
+
+    fn parse_audio(&mut self, default_id: String) -> Result<AudioClip, DslError> {
+        self.expect_kind(TokenKind::LParen, "`(`")?;
+        self.skip_newlines();
+        let (path, _) = self.take_string()?;
+        let mut id = default_id;
+        let mut start = 0.0_f64;
+        let mut offset = 0.0_f64;
+        let mut gain = 1.0_f32;
+
+        loop {
+            self.skip_newlines();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                    self.skip_newlines();
+                    if matches!(self.cur().kind, TokenKind::RParen) {
+                        self.bump();
+                        break;
+                    }
+                    let (key, key_span) = self.take_ident()?;
+                    self.expect_kind(TokenKind::Colon, "`:`")?;
+                    match key.as_str() {
+                        "id" => {
+                            let (s, _) = self.take_string()?;
+                            id = s;
+                        }
+                        "start" => start = self.parse_seconds()?,
+                        "offset" => offset = self.parse_seconds()?,
+                        "gain" => {
+                            let val = self.parse_param_value()?;
+                            gain = match val {
+                                ParamValue::Float(f) => f,
+                                ParamValue::Int(i) => i as f32,
+                                _ => {
+                                    return Err(DslError::new(
+                                        key_span,
+                                        "expected numeric `gain` in audio(...)",
+                                    ));
+                                }
+                            };
+                        }
+                        other => {
+                            return Err(DslError::new(
+                                key_span,
+                                format!("unknown audio(...) argument `{other}`"),
+                            ));
+                        }
+                    }
+                }
+                TokenKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    return Err(DslError::new(
+                        self.cur().span,
+                        "expected `,` or `)` in audio(...) call",
+                    ));
+                }
+            }
+        }
+
+        Ok(AudioClip {
+            id,
+            path,
+            start,
+            offset,
+            gain,
         })
     }
 
@@ -1419,6 +1616,26 @@ pub fn format_graph(graph: &Graph) -> String {
         out.push('\n');
     }
 
+    if !graph.audio.is_empty() {
+        for clip in &graph.audio {
+            let _ = write!(out, "audio(\"{}\"", escape_str(&clip.path));
+            if !clip.id.starts_with("audio_") {
+                let _ = write!(out, ", id: \"{}\"", escape_str(&clip.id));
+            }
+            if clip.start.abs() > 1e-9 {
+                let _ = write!(out, ", start: {}s", fmt_f64(clip.start));
+            }
+            if clip.offset.abs() > 1e-9 {
+                let _ = write!(out, ", offset: {}s", fmt_f64(clip.offset));
+            }
+            if (clip.gain - 1.0).abs() > 1e-5 {
+                let _ = write!(out, ", gain: {}", ParamValue::Float(clip.gain));
+            }
+            out.push_str(")\n");
+        }
+        out.push('\n');
+    }
+
     for node in &graph.nodes {
         match &node.kind {
             NodeKind::Shader {
@@ -1455,10 +1672,13 @@ pub fn format_graph(graph: &Graph) -> String {
                 pos,
                 color,
                 opacity,
+                align,
+                reveal,
+                font,
             } => {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{} = text(\"{}\", size: {}, pos: {}, color: {}, opacity: {})",
+                    "{} = text(\"{}\", size: {}, pos: {}, color: {}, opacity: {}",
                     node.id,
                     escape_str(content),
                     format_expr(size),
@@ -1466,6 +1686,45 @@ pub fn format_graph(graph: &Graph) -> String {
                     format_expr(color),
                     format_expr(opacity)
                 );
+                if *align != TextAlign::Left {
+                    let _ = write!(out, ", align: {align}");
+                }
+                if *reveal != ParamExpr::Const(ParamValue::Float(1.0)) {
+                    let _ = write!(out, ", reveal: {}", format_expr(reveal));
+                }
+                if let Some(font_path) = font {
+                    let _ = write!(out, ", font: \"{}\"", escape_str(font_path));
+                }
+                out.push_str(")\n");
+            }
+            NodeKind::Typst {
+                source,
+                ppi,
+                pos,
+                scale,
+                opacity,
+                align,
+                reveal,
+            } => {
+                let _ = write!(
+                    out,
+                    "{} = typst(\"{}\", pos: {}, scale: {}, opacity: {}",
+                    node.id,
+                    escape_str(source),
+                    format_expr(pos),
+                    format_expr(scale),
+                    format_expr(opacity)
+                );
+                if (*ppi - 288.0).abs() > 1e-3 {
+                    let _ = write!(out, ", ppi: {}", ParamValue::Float(*ppi));
+                }
+                if *align != TextAlign::Left {
+                    let _ = write!(out, ", align: {align}");
+                }
+                if *reveal != ParamExpr::Const(ParamValue::Float(1.0)) {
+                    let _ = write!(out, ", reveal: {}", format_expr(reveal));
+                }
+                out.push_str(")\n");
             }
             NodeKind::Overlay {
                 path,
@@ -1698,6 +1957,51 @@ out = switch(branch, a, b, default: a)
         let formatted = format_graph(&g1);
         let g2 = parse_str(&formatted).unwrap();
         assert_eq!(g1.scene, g2.scene);
+        assert_eq!(g1.tracks, g2.tracks);
+        for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.kind, b.kind);
+        }
+    }
+
+    #[test]
+    fn parses_and_roundtrips_audio_kinetic_text_and_typst() {
+        let dsl = r#"
+scene 1280x720 @ 60fps, duration 4s
+
+audio("beat.wav", start: 0.5s, offset: 0.25s, gain: 0.85)
+r = curve(0s: 0.0 auto, 1.5s: 1.0 auto)
+
+bg = shader("ring.wgsl")
+eq = typst("$ hat(f)(xi) = integral f(t) e^(-2 pi i xi t) dif t $", ppi: 300.0, pos: [0.5, 0.2], scale: 0.7, opacity: 1.0, align: center, reveal: r)
+hud = text("t = {time:.2f}", size: 28.0, pos: [0.5, 0.88], color: [1.0, 1.0, 1.0, 1.0], opacity: 0.9, align: center, reveal: r)
+out = composite(bg, eq: over, hud: over)
+"#;
+        let g1 = parse_str(dsl).unwrap();
+        assert_eq!(g1.audio.len(), 1);
+        assert_eq!(g1.audio[0].path, "beat.wav");
+        assert!((g1.audio[0].gain - 0.85).abs() < 1e-5);
+        assert!(matches!(
+            &g1.nodes[1].kind,
+            NodeKind::Typst {
+                align: TextAlign::Center,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &g1.nodes[2].kind,
+            NodeKind::Text {
+                align: TextAlign::Center,
+                ..
+            }
+        ));
+
+        let compiled = compile(&g1, None).unwrap();
+        assert_eq!(compiled.passes.len(), 4);
+
+        let formatted = format_graph(&g1);
+        let g2 = parse_str(&formatted).unwrap();
+        assert_eq!(g1.audio, g2.audio);
         assert_eq!(g1.tracks, g2.tracks);
         for (a, b) in g1.nodes.iter().zip(g2.nodes.iter()) {
             assert_eq!(a.id, b.id);

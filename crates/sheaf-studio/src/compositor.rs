@@ -194,13 +194,22 @@ impl Compositor<StudioState> for SheafCompositor {
                 for (nid, ov) in &state.switch_overrides {
                     engine.set_switch_override(nid.clone(), *ov);
                 }
+                if state.audio.is_live_input_active() {
+                    engine.set_live_tracks(state.audio.live_tracks());
+                    engine.upload_audio_fft(state.audio.live_fft_256x2(), true);
+                } else {
+                    engine.clear_live_audio();
+                }
+            } else {
+                engine.clear_live_audio();
             }
 
-            match engine.render_frame(
+            match engine.render_frame_with_scale(
                 &state.graph,
                 &state.base_dir,
                 sample,
                 state.inspect_node.as_ref(),
+                state.preview_scale,
             ) {
                 Ok(res) => {
                     state.last_pool_stats = res.pool_stats;

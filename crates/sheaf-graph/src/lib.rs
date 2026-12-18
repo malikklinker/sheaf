@@ -16,7 +16,8 @@ pub use curve::{
 };
 pub use dsl::{DslError, format_graph, parse_str};
 pub use ir::{
-    BlendMode, CompositeLayer, ExecutionMode, Graph, Node, NodeId, NodeKind, SceneConfig, Span,
+    AudioClip, BlendMode, CompositeLayer, ExecutionMode, Graph, Node, NodeId, NodeKind,
+    SceneConfig, Span, TextAlign,
 };
 pub use param::{Easing, Keyframe, ParamExpr, ParamType, ParamValue};
 pub use time::{FrameRate, Sample, TimeError};

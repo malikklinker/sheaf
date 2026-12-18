@@ -1,14 +1,23 @@
 //! Multi-pass render-graph executor running on an injected `wgpu::Device` and `wgpu::Queue`.
 
+use crate::audio::{
+    DecodedAudio, FFT_TEX_HEIGHT, FFT_TEX_WIDTH, f32_to_f16, fft_spectrum_and_wave_256x2,
+    mix_audio_clips,
+};
 use crate::pipeline::{
     COMPOSITE_WGSL, HDR_FORMAT, OUTPUT_FORMAT, OVERLAY_WGSL, PipelineCache, TONEMAP_WGSL,
 };
 use crate::pool::{PoolHandle, PoolStats, TexturePool, TextureSpec};
 use crate::reflect::pack_uniforms;
-use crate::text::{load_png_rgba, rasterize_text_rgba};
+use crate::text::{
+    interpolate_text_template, load_png_rgba, rasterize_text_kinetic, render_typst_rgba,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use sheaf_graph::{ExecutionMode, Graph, NodeId, NodeKind, ParamValue, Sample, validate};
+use sheaf_graph::{
+    AudioClip, ExecutionMode, Graph, NodeId, NodeKind, ParamExpr, ParamValue, Sample, TextAlign,
+    Track, TrackId, validate,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -46,6 +55,7 @@ struct FeedbackState {
 #[derive(Debug, Clone, Default)]
 pub struct StatefulContext {
     pub switch_overrides: HashMap<NodeId, usize>,
+    pub live_tracks: HashMap<TrackId, f32>,
 }
 
 /// Stateful render-graph executor that owns GPU caches and transient HDR render targets.
@@ -57,6 +67,10 @@ pub struct RenderEngine {
     pool: TexturePool,
     uniform_buffers: HashMap<(NodeId, usize), (u64, wgpu::Buffer)>,
     static_textures: HashMap<String, CachedStaticTexture>,
+    dynamic_text_textures: HashMap<NodeId, (String, CachedStaticTexture)>,
+    audio_fft_texture: CachedStaticTexture,
+    live_fft_uploaded: bool,
+    cached_audio_mix: Option<(String, DecodedAudio)>,
     feedback_textures: HashMap<NodeId, FeedbackState>,
     last_rendered_frame: Option<u64>,
     stateful: StatefulContext,
@@ -76,6 +90,10 @@ impl RenderEngine {
             ..Default::default()
         });
 
+        let audio_fft_texture = create_audio_fft_texture(&device);
+        let silence = vec![[0.0_f32, 0.0, 0.0, 1.0]; (FFT_TEX_WIDTH * FFT_TEX_HEIGHT) as usize];
+        write_audio_fft_texture(&queue, &audio_fft_texture._texture, &silence);
+
         Self {
             device,
             queue,
@@ -84,6 +102,10 @@ impl RenderEngine {
             pool: TexturePool::new(),
             uniform_buffers: HashMap::new(),
             static_textures: HashMap::new(),
+            dynamic_text_textures: HashMap::new(),
+            audio_fft_texture,
+            live_fft_uploaded: false,
+            cached_audio_mix: None,
             feedback_textures: HashMap::new(),
             last_rendered_frame: None,
             stateful: StatefulContext::default(),
@@ -103,6 +125,33 @@ impl RenderEngine {
 
     pub fn clear_switch_overrides(&mut self) {
         self.stateful.switch_overrides.clear();
+    }
+
+    pub fn set_live_track(&mut self, track: TrackId, value: Option<f32>) {
+        match value {
+            Some(v) => {
+                self.stateful.live_tracks.insert(track, v);
+            }
+            None => {
+                self.stateful.live_tracks.remove(&track);
+            }
+        }
+    }
+
+    pub fn set_live_tracks(&mut self, tracks: HashMap<TrackId, f32>) {
+        self.stateful.live_tracks = tracks;
+    }
+
+    pub fn clear_live_audio(&mut self) {
+        self.stateful.live_tracks.clear();
+        self.live_fft_uploaded = false;
+    }
+
+    pub fn upload_audio_fft(&mut self, rows_256x2: &[[f32; 4]], is_live: bool) {
+        if rows_256x2.len() == (FFT_TEX_WIDTH * FFT_TEX_HEIGHT) as usize {
+            write_audio_fft_texture(&self.queue, &self.audio_fft_texture._texture, rows_256x2);
+            self.live_fft_uploaded = is_live;
+        }
     }
 
     pub fn stateful_context(&self) -> &StatefulContext {
@@ -126,8 +175,26 @@ impl RenderEngine {
         sample: Sample,
         inspect_node: Option<&NodeId>,
     ) -> Result<FrameResult> {
+        self.render_frame_with_scale(graph, base_dir, sample, inspect_node, 1.0)
+    }
+
+    /// Evaluates and executes the render graph at a scaled resolution (`scale` in `0.25..=1.0`),
+    /// scaling shader targets and kinetic text rasterization uniformly while preserving exact layout geometry.
+    pub fn render_frame_with_scale(
+        &mut self,
+        graph: &Graph,
+        base_dir: &Path,
+        sample: Sample,
+        inspect_node: Option<&NodeId>,
+        scale: f32,
+    ) -> Result<FrameResult> {
         let compiled = validate::compile(graph, inspect_node)?;
-        let size = [compiled.scene.width, compiled.scene.height];
+        let scene_size = [compiled.scene.width, compiled.scene.height];
+        let size = [
+            scaled_even(scene_size[0], scale),
+            scaled_even(scene_size[1], scale),
+        ];
+        let eff_scale_y = size[1] as f32 / scene_size[1].max(1) as f32;
         let max_dim = self.device.limits().max_texture_dimension_2d;
         ensure!(
             size[0] > 0 && size[1] > 0 && size[0] <= max_dim && size[1] <= max_dim,
@@ -145,6 +212,18 @@ impl RenderEngine {
             self.feedback_textures.clear();
         }
         self.pool.begin_frame();
+
+        if !graph.audio.is_empty()
+            && (graph.scene.mode == ExecutionMode::Timeline || !self.live_fft_uploaded)
+        {
+            self.update_timeline_audio_fft(graph, base_dir, time_seconds)?;
+        }
+
+        let live_tracks = if graph.scene.mode == ExecutionMode::Stateful {
+            &self.stateful.live_tracks
+        } else {
+            &empty_live_tracks()
+        };
 
         // Pre-compile/reflect shader passes & validate wire names against Naga bindings.
         let mut shader_sources = HashMap::new();
@@ -227,7 +306,7 @@ impl RenderEngine {
                         .map(|(k, expr)| {
                             (
                                 k.clone(),
-                                expr.eval_with_tracks(time_seconds, &graph.tracks),
+                                eval_with_live(expr, time_seconds, &graph.tracks, live_tracks),
                             )
                         })
                         .collect();
@@ -271,6 +350,15 @@ impl RenderEngine {
 
                     let mut bg_entries = Vec::new();
                     for tex in &compiled_pass.reflected.textures {
+                        if tex.name == "audio_fft" && !inputs.contains_key("audio_fft") {
+                            bg_entries.push(wgpu::BindGroupEntry {
+                                binding: tex.binding,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.audio_fft_texture.view,
+                                ),
+                            });
+                            continue;
+                        }
                         let src_node_id = &inputs[&tex.name];
                         let dep_pass_idx = compiled
                             .passes
@@ -349,11 +437,14 @@ impl RenderEngine {
                         let mut owned_intermediate: Option<PoolHandle> = None;
 
                         for (layer_idx, layer) in layers.iter().enumerate() {
-                            let opacity = layer
-                                .opacity
-                                .eval_with_tracks(time_seconds, &graph.tracks)
-                                .as_f32()
-                                .unwrap_or(1.0);
+                            let opacity = eval_with_live(
+                                &layer.opacity,
+                                time_seconds,
+                                &graph.tracks,
+                                live_tracks,
+                            )
+                            .as_f32()
+                            .unwrap_or(1.0);
                             if opacity <= 1e-4 {
                                 continue;
                             }
@@ -464,11 +555,14 @@ impl RenderEngine {
                     pos,
                     color,
                     opacity,
+                    align,
+                    reveal,
+                    font,
                 } => {
-                    let opacity_val = opacity
-                        .eval_with_tracks(time_seconds, &graph.tracks)
-                        .as_f32()
-                        .unwrap_or(1.0);
+                    let opacity_val =
+                        eval_with_live(opacity, time_seconds, &graph.tracks, live_tracks)
+                            .as_f32()
+                            .unwrap_or(1.0);
                     let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
                     if opacity_val <= 1e-4 {
                         clear_texture(
@@ -477,37 +571,76 @@ impl RenderEngine {
                             self.pool.view(target_handle),
                         );
                     } else {
-                        let font_size = font_size_expr
-                            .eval_with_tracks(time_seconds, &graph.tracks)
-                            .as_f32()
-                            .unwrap_or(48.0);
-                        let key = format!("text:{content}:{:08x}", font_size.to_bits());
-                        if !self.static_textures.contains_key(&key) {
-                            let (tex_size, rgba) = rasterize_text_rgba(content, font_size)?;
+                        let font_size = eval_with_live(
+                            font_size_expr,
+                            time_seconds,
+                            &graph.tracks,
+                            live_tracks,
+                        )
+                        .as_f32()
+                        .unwrap_or(48.0);
+                        let scaled_font_size = (font_size * eff_scale_y).max(6.0);
+                        let reveal_val =
+                            eval_with_live(reveal, time_seconds, &graph.tracks, live_tracks)
+                                .as_f32()
+                                .unwrap_or(1.0)
+                                .clamp(0.0, 1.0);
+                        let resolved_text = interpolate_text_template(
+                            content,
+                            time_seconds,
+                            sample.frame,
+                            &graph.tracks,
+                            live_tracks,
+                        );
+                        let q_rev = (reveal_val * 240.0).round() as u32;
+                        let font_path = font.as_ref().map(|f| base_dir.join(f));
+                        let cache_key = format!(
+                            "text:{}:{}:{}:{:08x}:{}",
+                            resolved_text,
+                            align,
+                            q_rev,
+                            scaled_font_size.to_bits(),
+                            font.as_deref().unwrap_or("")
+                        );
+                        let needs_raster = self
+                            .dynamic_text_textures
+                            .get(&node.id)
+                            .is_none_or(|(k, _)| k != &cache_key);
+                        if needs_raster {
+                            let (tex_size, rgba) = rasterize_text_kinetic(
+                                &resolved_text,
+                                scaled_font_size,
+                                *align,
+                                reveal_val,
+                                font_path.as_deref(),
+                            )?;
                             let uploaded = upload_srgb_texture(
                                 &self.device,
                                 &self.queue,
-                                &key,
+                                &cache_key,
                                 tex_size,
                                 &rgba,
                             );
-                            self.static_textures.insert(key.clone(), uploaded);
+                            self.dynamic_text_textures
+                                .insert(node.id.clone(), (cache_key, uploaded));
                         }
 
                         let pos_val = eval_vec2(
-                            pos.eval_with_tracks(time_seconds, &graph.tracks),
+                            eval_with_live(pos, time_seconds, &graph.tracks, live_tracks),
                             [0.05, 0.05],
                         );
                         let color_val = eval_vec4(
-                            color.eval_with_tracks(time_seconds, &graph.tracks),
+                            eval_with_live(color, time_seconds, &graph.tracks, live_tracks),
                             [1.0, 1.0, 1.0, 1.0],
                         );
-                        let tex_entry = &self.static_textures[&key];
+                        let tex_entry = &self.dynamic_text_textures[&node.id].1;
+                        let norm_w = tex_entry.size[0] as f32 / size[0] as f32;
+                        let norm_h = tex_entry.size[1] as f32 / size[1] as f32;
                         let rect = [
-                            pos_val[0],
+                            aligned_rect_x(pos_val[0], norm_w, *align),
                             pos_val[1],
-                            tex_entry.size[0] as f32 / size[0] as f32,
-                            tex_entry.size[1] as f32 / size[1] as f32,
+                            norm_w,
+                            norm_h,
                         ];
                         let tint = [
                             color_val[0],
@@ -529,6 +662,8 @@ impl RenderEngine {
                             pass.pass_index,
                             rect,
                             tint,
+                            1.0,
+                            0.0,
                         )?;
                     }
 
@@ -538,7 +673,96 @@ impl RenderEngine {
                         kind: "text".to_string(),
                         last_use_pass: pass.last_use_pass,
                         textures_bound: 1,
-                        uniform_bytes: 32,
+                        uniform_bytes: 48,
+                    });
+                    live_handles.insert(pass.pass_index, target_handle);
+                }
+                NodeKind::Typst {
+                    source,
+                    ppi,
+                    pos,
+                    scale,
+                    opacity,
+                    align,
+                    reveal,
+                } => {
+                    let opacity_val =
+                        eval_with_live(opacity, time_seconds, &graph.tracks, live_tracks)
+                            .as_f32()
+                            .unwrap_or(1.0);
+                    let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
+                    if opacity_val <= 1e-4 {
+                        clear_texture(
+                            &mut encoder,
+                            &format!("skip typst {}", node.id),
+                            self.pool.view(target_handle),
+                        );
+                    } else {
+                        let key = format!(
+                            "typst:{}:{:08x}",
+                            blake3::hash(source.as_bytes()).to_hex(),
+                            ppi.to_bits()
+                        );
+                        if !self.static_textures.contains_key(&key) {
+                            let (tex_size, rgba) = render_typst_rgba(source, *ppi)?;
+                            let uploaded = upload_srgb_texture(
+                                &self.device,
+                                &self.queue,
+                                &key,
+                                tex_size,
+                                &rgba,
+                            );
+                            self.static_textures.insert(key.clone(), uploaded);
+                        }
+
+                        let pos_val = eval_vec2(
+                            eval_with_live(pos, time_seconds, &graph.tracks, live_tracks),
+                            [0.5, 0.5],
+                        );
+                        let scale_val =
+                            eval_with_live(scale, time_seconds, &graph.tracks, live_tracks)
+                                .as_f32()
+                                .unwrap_or(1.0);
+                        let reveal_val =
+                            eval_with_live(reveal, time_seconds, &graph.tracks, live_tracks)
+                                .as_f32()
+                                .unwrap_or(1.0);
+
+                        let tex_entry = &self.static_textures[&key];
+                        let norm_w = (tex_entry.size[0] as f32 * scale_val) / scene_size[0] as f32;
+                        let norm_h = (tex_entry.size[1] as f32 * scale_val) / scene_size[1] as f32;
+                        let rect = [
+                            aligned_rect_x(pos_val[0], norm_w, *align),
+                            pos_val[1],
+                            norm_w,
+                            norm_h,
+                        ];
+
+                        render_overlay_quad(
+                            &self.device,
+                            &self.queue,
+                            &self.sampler,
+                            &mut self.cache,
+                            &mut self.uniform_buffers,
+                            &mut encoder,
+                            &node.id,
+                            &tex_entry.view,
+                            self.pool.view(target_handle),
+                            pass.pass_index,
+                            rect,
+                            [1.0, 1.0, 1.0, opacity_val],
+                            reveal_val,
+                            0.045,
+                        )?;
+                    }
+
+                    reports.push(PassReport {
+                        pass_index: pass.pass_index,
+                        id: node.id.clone(),
+                        kind: "typst".to_string(),
+                        last_use_pass: pass.last_use_pass,
+                        textures_bound: 1,
+                        uniform_bytes: 48,
                     });
                     live_handles.insert(pass.pass_index, target_handle);
                 }
@@ -558,23 +782,22 @@ impl RenderEngine {
                     }
 
                     let pos_val = eval_vec2(
-                        pos.eval_with_tracks(time_seconds, &graph.tracks),
+                        eval_with_live(pos, time_seconds, &graph.tracks, live_tracks),
                         [0.0, 0.0],
                     );
-                    let scale_val = scale
-                        .eval_with_tracks(time_seconds, &graph.tracks)
+                    let scale_val = eval_with_live(scale, time_seconds, &graph.tracks, live_tracks)
                         .as_f32()
                         .unwrap_or(1.0);
-                    let opacity_val = opacity
-                        .eval_with_tracks(time_seconds, &graph.tracks)
-                        .as_f32()
-                        .unwrap_or(1.0);
+                    let opacity_val =
+                        eval_with_live(opacity, time_seconds, &graph.tracks, live_tracks)
+                            .as_f32()
+                            .unwrap_or(1.0);
                     let tex_entry = &self.static_textures[&key];
                     let rect = [
                         pos_val[0],
                         pos_val[1],
-                        (tex_entry.size[0] as f32 * scale_val) / size[0] as f32,
-                        (tex_entry.size[1] as f32 * scale_val) / size[1] as f32,
+                        (tex_entry.size[0] as f32 * scale_val) / scene_size[0] as f32,
+                        (tex_entry.size[1] as f32 * scale_val) / scene_size[1] as f32,
                     ];
 
                     let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
@@ -591,6 +814,8 @@ impl RenderEngine {
                         pass.pass_index,
                         rect,
                         [1.0, 1.0, 1.0, opacity_val],
+                        1.0,
+                        0.0,
                     )?;
 
                     reports.push(PassReport {
@@ -599,7 +824,7 @@ impl RenderEngine {
                         kind: "overlay".to_string(),
                         last_use_pass: pass.last_use_pass,
                         textures_bound: 1,
-                        uniform_bytes: 32,
+                        uniform_bytes: 48,
                     });
                     live_handles.insert(pass.pass_index, target_handle);
                 }
@@ -662,7 +887,7 @@ impl RenderEngine {
                     {
                         Some(over)
                     } else {
-                        match selector.eval_with_tracks(time_seconds, &graph.tracks) {
+                        match eval_with_live(selector, time_seconds, &graph.tracks, live_tracks) {
                             ParamValue::Uint(v) => Some(v as usize),
                             ParamValue::Int(v) if v >= 0 => Some(v as usize),
                             ParamValue::Bool(b) => Some(usize::from(b)),
@@ -817,6 +1042,9 @@ pub fn validate_shader_wires(
     reflected: &crate::reflect::ReflectedShader,
 ) -> Result<()> {
     for tex in &reflected.textures {
+        if tex.name == "audio_fft" {
+            continue;
+        }
         if !inputs.contains_key(&tex.name) {
             bail!(
                 "shader node `{node_name}` requires texture input `{}` (binding {}), which is not wired in the graph",
@@ -1002,20 +1230,26 @@ fn render_overlay_quad(
     pass_index: usize,
     rect: [f32; 4],
     color: [f32; 4],
+    reveal: f32,
+    feather: f32,
 ) -> Result<()> {
-    let mut udata = [0u8; 32];
+    let reveal_params = [reveal.clamp(0.0, 1.0), feather, 0.0_f32, 0.0_f32];
+    let mut udata = [0u8; 48];
     for (i, v) in rect.iter().enumerate() {
         udata[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     for (i, v) in color.iter().enumerate() {
         udata[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
+    for (i, v) in reveal_params.iter().enumerate() {
+        udata[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
 
     let buf = ensure_uniform_buffer(
         device,
         uniform_buffers,
         (node_id.clone(), 0),
-        32,
+        48,
         node_id.as_str(),
     );
     queue.write_buffer(buf, 0, &udata);
@@ -1055,6 +1289,110 @@ fn render_overlay_quad(
     Ok(())
 }
 
+impl RenderEngine {
+    fn update_timeline_audio_fft(
+        &mut self,
+        graph: &Graph,
+        base_dir: &Path,
+        time_seconds: f64,
+    ) -> Result<()> {
+        let key = audio_mix_cache_key(&graph.audio, base_dir, graph.scene.duration);
+        let needs_mix = self
+            .cached_audio_mix
+            .as_ref()
+            .is_none_or(|(k, _)| k != &key);
+        if needs_mix {
+            let mixed = mix_audio_clips(&graph.audio, base_dir, 0.0, graph.scene.duration, 48_000)?;
+            self.cached_audio_mix = Some((key, mixed));
+        }
+        if let Some((_, mix)) = &self.cached_audio_mix {
+            let center = (time_seconds.max(0.0) * f64::from(mix.sample_rate)).round() as usize;
+            let tex_rows = fft_spectrum_and_wave_256x2(&mix.mono, center, mix.sample_rate);
+            write_audio_fft_texture(&self.queue, &self.audio_fft_texture._texture, &tex_rows);
+        }
+        Ok(())
+    }
+}
+
+fn audio_mix_cache_key(clips: &[AudioClip], base_dir: &Path, duration: f64) -> String {
+    let mut parts = vec![format!("{}|{:.4}", base_dir.display(), duration)];
+    for c in clips {
+        parts.push(format!(
+            "{}:{}:{}:{}:{}",
+            c.id, c.path, c.start, c.offset, c.gain
+        ));
+    }
+    parts.join(";")
+}
+
+fn create_audio_fft_texture(device: &wgpu::Device) -> CachedStaticTexture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sheaf builtin audio_fft (256x2)"),
+        size: wgpu::Extent3d {
+            width: FFT_TEX_WIDTH,
+            height: FFT_TEX_HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    CachedStaticTexture {
+        size: [FFT_TEX_WIDTH, FFT_TEX_HEIGHT],
+        _texture: texture,
+        view,
+    }
+}
+
+fn write_audio_fft_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, rows_256x2: &[[f32; 4]]) {
+    let mut bytes = Vec::with_capacity(rows_256x2.len() * 8);
+    for px in rows_256x2 {
+        for ch in px {
+            bytes.extend_from_slice(&f32_to_f16(*ch).to_le_bytes());
+        }
+    }
+    queue.write_texture(
+        texture.as_image_copy(),
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(FFT_TEX_WIDTH * 8),
+            rows_per_image: Some(FFT_TEX_HEIGHT),
+        },
+        texture.size(),
+    );
+}
+
+fn empty_live_tracks() -> HashMap<TrackId, f32> {
+    HashMap::new()
+}
+
+fn eval_with_live(
+    expr: &ParamExpr,
+    time_seconds: f64,
+    tracks: &BTreeMap<TrackId, Track>,
+    live_tracks: &HashMap<TrackId, f32>,
+) -> ParamValue {
+    if let ParamExpr::Track(tid) = expr
+        && let Some(&live_val) = live_tracks.get(tid)
+    {
+        return ParamValue::Float(live_val);
+    }
+    expr.eval_with_tracks(time_seconds, tracks)
+}
+
+fn aligned_rect_x(anchor_x: f32, norm_w: f32, align: TextAlign) -> f32 {
+    match align {
+        TextAlign::Left => anchor_x,
+        TextAlign::Center => anchor_x - 0.5 * norm_w,
+        TextAlign::Right => anchor_x - norm_w,
+    }
+}
+
 fn eval_vec2(val: ParamValue, default: [f32; 2]) -> [f32; 2] {
     match val {
         ParamValue::Vec2(v) => v,
@@ -1067,5 +1405,31 @@ fn eval_vec4(val: ParamValue, default: [f32; 4]) -> [f32; 4] {
         ParamValue::Vec4(v) | ParamValue::Color(v) => v,
         ParamValue::Vec3([r, g, b]) => [r, g, b, 1.0],
         _ => default,
+    }
+}
+
+fn scaled_even(dim: u32, scale: f32) -> u32 {
+    if !scale.is_finite() || (scale - 1.0).abs() < 1e-4 {
+        return dim;
+    }
+    let s = f64::from(scale.clamp(0.25, 1.0));
+    let min_dim = dim.min(64);
+    let raw = ((f64::from(dim) * s).round() as u32).clamp(min_dim, dim);
+    let even = raw & !1;
+    if even == 0 { dim.max(1) } else { even }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scaled_even;
+
+    #[test]
+    fn scaled_even_preserves_full_and_rounds_to_even() {
+        assert_eq!(scaled_even(1280, 1.0), 1280);
+        assert_eq!(scaled_even(1920, 0.5), 960);
+        assert_eq!(scaled_even(1080, 0.5), 540);
+        assert_eq!(scaled_even(129, 0.5), 64);
+        assert_eq!(scaled_even(100, 0.5), 64);
+        assert_eq!(scaled_even(100, 0.1), 64);
     }
 }

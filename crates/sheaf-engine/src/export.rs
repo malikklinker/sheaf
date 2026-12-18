@@ -4,6 +4,7 @@
 //! frames over a bounded channel (`depth = 3`) to a background writer thread
 //! piping into `ffmpeg`, keeping memory usage bounded regardless of video length.
 
+use crate::audio::{mix_audio_clips, write_wav_f32_stereo};
 use crate::capture::CaptureSlot;
 use crate::executor::RenderEngine;
 use anyhow::{Context, Result, ensure};
@@ -120,7 +121,20 @@ pub fn export_mp4(
     }
 
     let temp_output = temp_path_for(output);
-    let mut process = FfmpegProcess::spawn(&temp_output, size, graph.scene.fps, options)?;
+    let mut mixed_wav_temp: Option<PathBuf> = None;
+    let mut effective_options = options.clone();
+    if effective_options.audio.is_none() && !graph.audio.is_empty() {
+        let start_sec = graph.scene.fps.sample(options.start).seconds();
+        let dur_sec = (frame_count as f64) / graph.scene.fps.as_f64();
+        let mixed = mix_audio_clips(&graph.audio, base_dir, start_sec, dur_sec, 48_000)?;
+        let wav_path = output.with_file_name(format!(".sheaf_mix_{}.wav", std::process::id()));
+        write_wav_f32_stereo(&wav_path, mixed.sample_rate, &mixed.stereo)?;
+        effective_options.audio = Some(wav_path.clone());
+        mixed_wav_temp = Some(wav_path);
+    }
+
+    let mut process =
+        FfmpegProcess::spawn(&temp_output, size, graph.scene.fps, &effective_options)?;
     let stdin = process.stdin.take().context("ffmpeg stdin missing")?;
 
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(3);
@@ -169,15 +183,25 @@ pub fn export_mp4(
     if let Some(err) = render_err {
         let _ = process.abort();
         let _ = std::fs::remove_file(&temp_output);
+        if let Some(wav) = &mixed_wav_temp {
+            let _ = std::fs::remove_file(wav);
+        }
         return Err(err);
     }
     if let Err(err) = writer_res {
         let _ = process.abort();
         let _ = std::fs::remove_file(&temp_output);
+        if let Some(wav) = &mixed_wav_temp {
+            let _ = std::fs::remove_file(wav);
+        }
         return Err(err);
     }
 
-    process.wait_and_commit(&temp_output, output, options.encoder)?;
+    let commit_res = process.wait_and_commit(&temp_output, output, options.encoder);
+    if let Some(wav) = &mixed_wav_temp {
+        let _ = std::fs::remove_file(wav);
+    }
+    commit_res?;
     let elapsed_secs = started.elapsed().as_secs_f64();
     let effective_fps = if elapsed_secs > 0.0 {
         frame_count as f64 / elapsed_secs

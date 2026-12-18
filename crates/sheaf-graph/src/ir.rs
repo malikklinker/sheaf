@@ -2,11 +2,68 @@
 
 use crate::{
     curve::{Track, TrackId, TrackStore},
-    param::ParamExpr,
+    param::{ParamExpr, ParamValue},
     time::FrameRate,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
+
+/// Horizontal text or Typst overlay anchor alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "left" => Some(Self::Left),
+            "center" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TextAlign {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        };
+        f.write_str(name)
+    }
+}
+
+fn default_audio_gain() -> f32 {
+    1.0
+}
+
+fn default_reveal_expr() -> ParamExpr {
+    ParamExpr::Const(ParamValue::Float(1.0))
+}
+
+fn default_typst_ppi() -> f32 {
+    288.0
+}
+
+/// Audio clip attached to the timeline for synchronized playback, FFT extraction, and MP4 muxing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub offset: f64,
+    #[serde(default = "default_audio_gain")]
+    pub gain: f32,
+}
 
 /// Controls how conditional `Switch` nodes resolve branch selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -134,6 +191,24 @@ pub enum NodeKind {
         pos: ParamExpr,
         color: ParamExpr,
         opacity: ParamExpr,
+        #[serde(default)]
+        align: TextAlign,
+        #[serde(default = "default_reveal_expr")]
+        reveal: ParamExpr,
+        #[serde(default)]
+        font: Option<String>,
+    },
+    Typst {
+        source: String,
+        #[serde(default = "default_typst_ppi")]
+        ppi: f32,
+        pos: ParamExpr,
+        scale: ParamExpr,
+        opacity: ParamExpr,
+        #[serde(default)]
+        align: TextAlign,
+        #[serde(default = "default_reveal_expr")]
+        reveal: ParamExpr,
     },
     Overlay {
         path: String,
@@ -189,6 +264,8 @@ pub struct Graph {
     pub scene: SceneConfig,
     #[serde(default)]
     pub tracks: BTreeMap<TrackId, Track>,
+    #[serde(default)]
+    pub audio: Vec<AudioClip>,
     pub nodes: Vec<Node>,
     pub output: NodeId,
 }
@@ -227,7 +304,7 @@ impl Graph {
                 }
                 deps
             }
-            NodeKind::Text { .. } | NodeKind::Overlay { .. } => Vec::new(),
+            NodeKind::Text { .. } | NodeKind::Typst { .. } | NodeKind::Overlay { .. } => Vec::new(),
             NodeKind::Feedback { init, .. } => init.iter().collect(),
             NodeKind::Switch { cases, default, .. } => {
                 let mut deps = Vec::with_capacity(cases.len() + 1);

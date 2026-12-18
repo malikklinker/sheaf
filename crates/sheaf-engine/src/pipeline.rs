@@ -75,12 +75,14 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
 /// Built-in sprite/text overlay shader targeting `Rgba16Float`.
 ///
-/// Maps normalized screen `uv` into `[0, 1]^2` inside `u.rect = [pos_x, pos_y, width, height]`
-/// and tints sampled RGBA pixels by `u.color = [r, g, b, opacity]`.
+/// Maps normalized screen `uv` into `[0, 1]^2` inside `u.rect = [pos_x, pos_y, width, height]`,
+/// tints sampled RGBA pixels by `u.color = [r, g, b, opacity]`, and applies an optional
+/// horizontal feathered mask driven by `u.reveal_params = [reveal, feather, 0, 0]`.
 pub const OVERLAY_WGSL: &str = r#"
 struct OverlayUniforms {
     rect: vec4<f32>,
     color: vec4<f32>,
+    reveal_params: vec4<f32>,
 }
 
 @group(0) @binding(0) var overlay_tex: texture_2d<f32>;
@@ -95,8 +97,15 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if !inside {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let a = clamp(sample.a * u.color.a, 0.0, 1.0);
-    return vec4<f32>(sample.rgb * u.color.rgb, a);
+    let rev = clamp(u.reveal_params.x, 0.0, 1.0);
+    let feather = max(u.reveal_params.y, 0.001);
+    var mask = 1.0;
+    if rev < 0.999 {
+        let edge = rev * (1.0 + 2.0 * feather) - feather;
+        mask = 1.0 - smoothstep(edge - feather, edge + feather, local.x);
+    }
+    let a = clamp(sample.a * u.color.a * mask, 0.0, 1.0);
+    return vec4<f32>(sample.rgb * u.color.rgb * mask, a);
 }
 "#;
 

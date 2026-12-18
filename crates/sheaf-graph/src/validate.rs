@@ -255,8 +255,16 @@ fn node_param_exprs(kind: &NodeKind) -> Vec<&ParamExpr> {
             pos,
             color,
             opacity,
+            reveal,
             ..
-        } => vec![size, pos, color, opacity],
+        } => vec![size, pos, color, opacity, reveal],
+        NodeKind::Typst {
+            pos,
+            scale,
+            opacity,
+            reveal,
+            ..
+        } => vec![pos, scale, opacity, reveal],
         NodeKind::Overlay {
             pos,
             scale,
@@ -304,6 +312,7 @@ mod tests {
         let graph = Graph {
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
+            audio: Vec::new(),
             nodes: vec![
                 shader_node("unused", &[]),
                 shader_node("field", &[]),
@@ -344,6 +353,7 @@ mod tests {
         let graph = Graph {
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
+            audio: Vec::new(),
             nodes: vec![
                 shader_node("a", &[("src", "b")]),
                 shader_node("b", &[("src", "a")]),
@@ -360,6 +370,7 @@ mod tests {
         let graph = Graph {
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
+            audio: Vec::new(),
             nodes: vec![
                 Node {
                     id: NodeId::from("prev"),
@@ -395,6 +406,7 @@ mod tests {
         let missing_track = Graph {
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
+            audio: Vec::new(),
             nodes: vec![
                 shader_node("a", &[]),
                 shader_node("b", &[]),
@@ -416,6 +428,7 @@ mod tests {
         let valid = Graph {
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
+            audio: Vec::new(),
             nodes: vec![
                 shader_node("a", &[]),
                 shader_node("b", &[]),

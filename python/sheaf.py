@@ -9,13 +9,17 @@ without ever attempting to rewrite Python source.
 from __future__ import annotations
 
 import argparse
+import cmath
 from dataclasses import dataclass
 from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import struct
+import subprocess
 import sys
 from typing import Any, Callable, Iterable
+import wave
 
 
 def _rational_fps(fps: int | float | tuple[int, int] | Fraction) -> dict[str, int]:
@@ -248,6 +252,107 @@ class TrackHandle:
         return min(self.eval(dur * i / (n - 1)) for i in range(n))
 
 
+def _decode_audio_mono(path: Path) -> tuple[int, list[float]]:
+    """Decode an audio file into `(sample_rate, mono_samples)` using stdlib `wave` or `ffmpeg`."""
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                ch = wf.getnchannels()
+                sr = wf.getframerate()
+                sw = wf.getsampwidth()
+                n_frames = wf.getnframes()
+                raw = wf.readframes(n_frames)
+            mono: list[float] = []
+            if sw == 1:
+                vals = [(b - 128) / 128.0 for b in raw]
+            elif sw == 2:
+                vals = [v / 32768.0 for v in struct.unpack(f"<{len(raw) // 2}h", raw)]
+            elif sw == 3:
+                vals = []
+                for i in range(0, len(raw), 3):
+                    sign = 0xFF if (raw[i + 2] & 0x80) else 0x00
+                    v = struct.unpack("<i", bytes([raw[i], raw[i + 1], raw[i + 2], sign]))[0]
+                    vals.append(v / 8388608.0)
+            elif sw == 4:
+                vals = [v / 2147483648.0 for v in struct.unpack(f"<{len(raw) // 4}i", raw)]
+            else:
+                raise ValueError(f"unsupported sample width {sw}")
+            if ch == 1:
+                return sr, vals
+            for i in range(0, len(vals) - ch + 1, ch):
+                mono.append(sum(vals[i : i + ch]) / ch)
+            return sr, mono
+        except wave.Error:
+            pass  # e.g. IEEE float WAV -> fall back to ffmpeg
+
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"],
+        capture_output=True,
+        check=True,
+    )
+    count = len(proc.stdout) // 4
+    mono = list(struct.unpack(f"<{count}f", proc.stdout))
+    return 48000, mono
+
+
+def _fft_radix2(samples: list[float]) -> list[float]:
+    n = len(samples)
+    j = 0
+    buf = [complex(x, 0.0) for x in samples]
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            buf[i], buf[j] = buf[j], buf[i]
+    length = 2
+    while length <= n:
+        ang = -2.0 * math.pi / length
+        wlen = cmath.exp(1j * ang)
+        half = length // 2
+        for start in range(0, n, length):
+            w = 1.0 + 0j
+            for off in range(half):
+                u = buf[start + off]
+                v = buf[start + off + half] * w
+                buf[start + off] = u + v
+                buf[start + off + half] = u - v
+                w *= wlen
+        length <<= 1
+    scale = 1.0 / (n * 0.25)
+    return [abs(c) * scale for c in buf[: n // 2]]
+
+
+def _window_mags(mono: list[float], center: int, fft_n: int = 1024) -> list[float]:
+    half = fft_n // 2
+    start = center - half
+    n_mono = len(mono)
+    win = [0.0] * fft_n
+    for i in range(fft_n):
+        idx = start + i
+        s = mono[idx] if 0 <= idx < n_mono else 0.0
+        win[i] = s * 0.5 * (1.0 - math.cos(2.0 * math.pi * i / (fft_n - 1)))
+    return _fft_radix2(win)
+
+
+def _envelope_smooth(raw: list[float], fps: float, attack: float, release: float) -> list[float]:
+    dt = 1.0 / max(fps, 1.0)
+    a_atk = 1.0 if attack <= 1e-4 else 1.0 - math.exp(-dt / attack)
+    a_rel = 1.0 if release <= 1e-4 else 1.0 - math.exp(-dt / release)
+    env = 0.0
+    out = []
+    for x in raw:
+        env += (x - env) * (a_atk if x > env else a_rel)
+        out.append(env)
+    peak = max(out) if out else 0.0
+    if peak > 1e-4:
+        inv = 1.0 / peak
+        out = [min(max(v * inv, 0.0), 1.0) for v in out]
+    return out
+
+
 class Scene:
     """Declarative builder for Sheaf render graphs and Python-generated signals."""
 
@@ -269,10 +374,13 @@ class Scene:
         self.duration = float(duration)
         self.mode = mode
         self.tracks: dict[str, dict[str, Any]] = {}
+        self.audio_clips: list[dict[str, Any]] = []
         self.nodes: list[dict[str, Any]] = []
         self._sidecar_tracks: dict[str, dict[str, Any]] = {}
+        self._audio_cache: dict[Path, tuple[int, list[float]]] = {}
 
         source = Path(script_path) if script_path else Path(sys.argv[0])
+        self._base_dir = source.resolve().parent
         sidecar = Path(f"{source}.tracks.json")
         if sidecar.exists():
             try:
@@ -370,6 +478,125 @@ class Scene:
             },
         )
 
+    def audio(
+        self,
+        path: str,
+        id: str | None = None,
+        start: float = 0.0,
+        offset: float = 0.0,
+        gain: float = 1.0,
+    ) -> str:
+        """Attach an audio clip to the scene timeline (playback, FFT texture, MP4 muxing)."""
+        clip_id = id or f"audio_{len(self.audio_clips)}"
+        self.audio_clips.append(
+            {
+                "id": clip_id,
+                "path": path,
+                "start": float(start),
+                "offset": float(offset),
+                "gain": float(gain),
+            }
+        )
+        return clip_id
+
+    def _load_audio_cached(self, path: str | Path) -> tuple[int, list[float]]:
+        p = Path(path)
+        if not p.is_absolute():
+            p = (self._base_dir / p).resolve()
+        if p not in self._audio_cache:
+            self._audio_cache[p] = _decode_audio_mono(p)
+        return self._audio_cache[p]
+
+    def audio_band(
+        self,
+        path: str | Path,
+        name: str,
+        lo_hz: float,
+        hi_hz: float,
+        attack: float = 0.012,
+        release: float = 0.14,
+        fps: float | None = None,
+    ) -> TrackHandle:
+        """Extract an envelope-smoothed FFT frequency band `[lo_hz, hi_hz]` into a `Sampled` track."""
+        sr, mono = self._load_audio_cached(path)
+        hz = float(fps if fps is not None else self.fps_float)
+        steps = max(2, int(round(self.duration * hz)) + 1)
+        fft_n = 1024
+        k0 = max(1, min(int(math.floor(lo_hz * fft_n / sr)), fft_n // 2 - 1))
+        k1 = max(k0 + 1, min(int(math.ceil(hi_hz * fft_n / sr)), fft_n // 2))
+        raw = []
+        for i in range(steps):
+            center = int(round((i / hz) * sr))
+            mags = _window_mags(mono, center, fft_n)
+            energy = sum(m * m for m in mags[k0:k1])
+            raw.append(math.sqrt(energy / (k1 - k0)))
+        return self.sample_values(name, _envelope_smooth(raw, hz, attack, release), fps=hz)
+
+    def audio_rms(
+        self,
+        path: str | Path,
+        name: str,
+        attack: float = 0.015,
+        release: float = 0.14,
+        fps: float | None = None,
+    ) -> TrackHandle:
+        """Extract normalized RMS loudness envelope from an audio clip into a `Sampled` track."""
+        sr, mono = self._load_audio_cached(path)
+        hz = float(fps if fps is not None else self.fps_float)
+        steps = max(2, int(round(self.duration * hz)) + 1)
+        half = 512
+        n_mono = len(mono)
+        raw = []
+        for i in range(steps):
+            center = int(round((i / hz) * sr))
+            lo = max(0, center - half)
+            hi = min(n_mono, center + half)
+            if hi <= lo:
+                raw.append(0.0)
+            else:
+                sq = sum(mono[k] * mono[k] for k in range(lo, hi))
+                raw.append(math.sqrt(sq / (hi - lo)))
+        return self.sample_values(name, _envelope_smooth(raw, hz, attack, release), fps=hz)
+
+    def audio_onsets(
+        self,
+        path: str | Path,
+        name: str,
+        fps: float | None = None,
+    ) -> TrackHandle:
+        """Extract spectral-flux beat/onset transient pulses normalized to `[0, 1]`."""
+        sr, mono = self._load_audio_cached(path)
+        hz = float(fps if fps is not None else self.fps_float)
+        steps = max(2, int(round(self.duration * hz)) + 1)
+        fft_n = 1024
+        prev = [0.0] * (fft_n // 2)
+        flux = []
+        for i in range(steps):
+            center = int(round((i / hz) * sr))
+            mags = _window_mags(mono, center, fft_n)
+            f = sum(max(0.0, mags[k] - prev[k]) for k in range(1, fft_n // 2))
+            prev = mags
+            flux.append(f)
+        spikes = []
+        for i in range(len(flux)):
+            lo = max(0, i - 6)
+            hi = min(len(flux), i + 7)
+            mean = sum(flux[lo:hi]) / (hi - lo)
+            spikes.append(max(0.0, flux[i] - mean * 1.25))
+        return self.sample_values(name, _envelope_smooth(spikes, hz, 0.004, 0.16), fps=hz)
+
+    def cues(self, json_path: str | Path) -> dict[str, float]:
+        """Load word/cue timestamps from a JSON mapping `{label: seconds}`."""
+        p = Path(json_path)
+        if not p.is_absolute():
+            p = (self._base_dir / p).resolve()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items()}
+        if isinstance(data, list):
+            return {str(item["word"]): float(item["start"]) for item in data}
+        raise ValueError(f"unsupported cue JSON shape in {p}")
+
     def shader(
         self,
         name: str,
@@ -457,6 +684,9 @@ class Scene:
         pos: Any = (0.06, 0.08),
         color: Any = (0.94, 0.96, 1.0, 1.0),
         opacity: Any = 1.0,
+        align: str = "left",
+        reveal: Any = 1.0,
+        font: str | None = None,
     ) -> NodeRef:
         self.nodes.append(
             {
@@ -468,6 +698,40 @@ class Scene:
                         "pos": _to_param_expr(pos),
                         "color": _to_param_expr(color),
                         "opacity": _to_param_expr(opacity),
+                        "align": align,
+                        "reveal": _to_param_expr(reveal),
+                        "font": font,
+                    }
+                },
+                "span": None,
+            }
+        )
+        return NodeRef(name)
+
+    def typst(
+        self,
+        name: str,
+        source: str,
+        ppi: float = 288.0,
+        pos: Any = (0.5, 0.5),
+        scale: Any = 1.0,
+        opacity: Any = 1.0,
+        align: str = "center",
+        reveal: Any = 1.0,
+    ) -> NodeRef:
+        """Render cached Typst mathematics/markup onto a linear-HDR layer with reveal wipe."""
+        self.nodes.append(
+            {
+                "id": name,
+                "kind": {
+                    "Typst": {
+                        "source": source,
+                        "ppi": float(ppi),
+                        "pos": _to_param_expr(pos),
+                        "scale": _to_param_expr(scale),
+                        "opacity": _to_param_expr(opacity),
+                        "align": align,
+                        "reveal": _to_param_expr(reveal),
                     }
                 },
                 "span": None,
@@ -527,6 +791,7 @@ class Scene:
                 "mode": self.mode,
             },
             "tracks": self.tracks,
+            "audio": self.audio_clips,
             "nodes": self.nodes,
             "output": out_id,
         }
