@@ -17,7 +17,9 @@ jobs:
       - name: Install rendering dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libegl-mesa0 libgl1-mesa-dri libxkbcommon-dev libwayland-dev libasound2-dev
+          sudo apt-get install -y ffmpeg libegl1 libegl-mesa0 libgl1-mesa-dri libxkbcommon-dev libwayland-dev libasound2-dev
+          # Check the EGL loader and Mesa driver before compiling the workspace.
+          python3 -c 'from ctypes import CDLL; CDLL("libEGL.so.1"); CDLL("libEGL_mesa.so.0")'
           curl -fsSL https://github.com/typst/typst/releases/download/v0.13.1/typst-x86_64-unknown-linux-musl.tar.xz -o typst.tar.xz
           echo "7d214bfeffc2e585dc422d1a09d2b144969421281e8c7f5d784b65fc69b5673f  typst.tar.xz" | sha256sum --check
           tar -xf typst.tar.xz typst-x86_64-unknown-linux-musl/typst
@@ -25,4 +27,5 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo test --locked --workspace
       - run: cargo build --locked --profile test -p sheaf-cli
+      - run: target/debug/sheaf-cli adapters --backend gl
       - run: python3 tests/render_feedback.py target/debug/sheaf-cli
