@@ -70,7 +70,36 @@ out = switch(branch, a, b, default: a)
     assert (root / "switch-0.png").read_bytes() != (root / "switch-12.png").read_bytes()
 
 
+def check_ribbons(cli: Path, root: Path) -> None:
+    """Two additive strips must match a reference fullscreen pass."""
+    (root / "strips.sheaf").write_text(
+        'scene 64x64 @ 24fps, duration 1s\n'
+        'strips = shader("strips.wgsl")\n'
+        'reference = shader("reference.wgsl")\n'
+    )
+    (root / "strips.wgsl").write_text("""
+// @ribbons(1, 2)
+struct V { @builtin(position) pos: vec4f, @location(0) color: vec3f }
+@vertex fn vs(@builtin(vertex_index) i:u32, @builtin(instance_index) j:u32) -> V {
+    let p = vec2f(f32(i%2u), f32(i/2u))*2.-1.;
+    return V(vec4f(p,0.,1.),vec3f(f32(j),1.-f32(j),0.));
+}
+@fragment fn fs_main(v:V) -> @location(0) vec4f { return vec4f(v.color,1.); }
+""")
+    (root / "reference.wgsl").write_text("""
+@fragment fn fs_main(@location(0) uv:vec2f) -> @location(0) vec4f {
+    return vec4f(1.,1.,0.,1.);
+}
+""")
+    for node in ("strips", "reference"):
+        subprocess.run([cli, "render-frame", "strips.sheaf", "--node", node,
+                        "--output", node + ".png", "--backend", "gl", "--allow-software"],
+                       cwd=root, check=True)
+    assert (root / "strips.png").read_bytes() == (root / "reference.png").read_bytes()
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))
         check_switch(Path(sys.argv[1]).resolve(), Path(directory))
+        check_ribbons(Path(sys.argv[1]).resolve(), Path(directory))

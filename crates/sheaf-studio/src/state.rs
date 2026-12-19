@@ -127,6 +127,7 @@ pub struct StudioState {
     pub compiled: CompiledGraph,
     pub reflected: HashMap<NodeId, ReflectedShader>,
 
+    pub focus_mode: bool,
     pub playing: bool,
     pub looping: bool,
     pub frame: u64,
@@ -203,6 +204,7 @@ impl StudioState {
             graph,
             compiled,
             reflected,
+            focus_mode: false,
             playing: false,
             looping: true,
             frame: 0,

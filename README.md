@@ -80,6 +80,12 @@ Studio scrubbing resets feedback on nonsequential jumps. Replay uses the scene t
 - If the source or sidecar changes externally while the document is dirty, Studio blocks saving over it. **Shift+S** writes a standalone `<scene>.local.json` beside the scene, preserving relative asset paths. Move an existing copy first. **Shift+R** discards local edits and reloads from disk.
 - If the source changes an overridden node, the loader reports a conflict. Back up the sidecar and reconcile the affected `node_overrides` entry. Removing just that entry accepts the source version of that node.
 
+## Trefoil knot
+
+[Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio's **Ink** theme includes a waveform scrubber and track previews. Press **F** to focus on the canvas.
+
+![Trefoil knot in Studio](docs/previews/trefoil-studio.png)
+
 ## Examples & Studio Showcase
 
 | Preview | Scene | Highlights |

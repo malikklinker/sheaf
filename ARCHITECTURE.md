@@ -50,3 +50,9 @@ Studio and CLI watch share dependency discovery in `sheaf_engine::assets`. Polli
 ## 4. Verification
 
 Run `cargo test --locked --workspace` with Python 3 and Typst available. For the software rendering check, build `sheaf-cli` and run `python3 tests/render_feedback.py target/debug/sheaf-cli` with Mesa OpenGL, FFmpeg and ffprobe installed. The test inspects a feedback-only target, compares sequential frames with replay and reset, and verifies the exported frame count.
+
+## 5. Procedural ribbon passes
+
+A WGSL shader with its own vertex entry can declare `// @ribbons(segments, instances)` on a separate line. Sheaf draws a triangle strip per instance with two vertices per sample, including both endpoints. Use `vertex_index / 2u` for the sample index, `vertex_index % 2u` for the side and `instance_index` for the strand. Output premultiplied radiance and coverage. RGB adds in the HDR target and alpha uses source-over. The pass has no depth buffer.
+
+Both counts must be positive and their total draw must fit within 4,194,304 vertices. Shaders without the directive still draw one fullscreen triangle. See [silk.wgsl](examples/trefoil/silk.wgsl) for a complete implementation.

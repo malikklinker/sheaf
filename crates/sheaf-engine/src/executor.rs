@@ -361,11 +361,11 @@ impl RenderEngine {
                         entries: &bg_entries,
                     });
 
-                    draw_fullscreen(
+                    draw_pass(
                         &mut encoder,
                         &format!("pass {} ({})", pass.pass_index, node.id),
                         self.pool.view(target_handle),
-                        &compiled_pass.pipeline,
+                        compiled_pass,
                         &bind_group,
                     );
 
@@ -471,11 +471,11 @@ impl RenderEngine {
                                     ],
                                 });
 
-                            draw_fullscreen(
+                            draw_pass(
                                 &mut encoder,
                                 &format!("composite {} layer {layer_idx}", node.id),
                                 self.pool.view(next_handle),
-                                &comp_pass.pipeline,
+                                comp_pass,
                                 &bind_group,
                             );
 
@@ -948,13 +948,7 @@ impl RenderEngine {
                 },
             ],
         });
-        draw_fullscreen(
-            &mut encoder,
-            "tonemap",
-            &output_view,
-            &tonemap.pipeline,
-            &tonemap_bg,
-        );
+        draw_pass(&mut encoder, "tonemap", &output_view, tonemap, &tonemap_bg);
 
         self.pool.release(final_hdr);
         self.queue.submit([encoder.finish()]);
@@ -1022,11 +1016,11 @@ fn ensure_uniform_buffer<'a>(
     &map[&key].1
 }
 
-fn draw_fullscreen(
+fn draw_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     target: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
+    shader: &CompiledShaderPass,
     bind_group: &wgpu::BindGroup,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1045,9 +1039,13 @@ fn draw_fullscreen(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    pass.set_pipeline(pipeline);
+    pass.set_pipeline(&shader.pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    if let Some(ribbons) = shader.reflected.ribbons {
+        pass.draw(0..2 * (ribbons.segments + 1), 0..ribbons.instances);
+    } else {
+        pass.draw(0..3, 0..1);
+    }
 }
 
 fn copy_to_pooled(
@@ -1205,11 +1203,11 @@ fn render_overlay_quad(
             },
         ],
     });
-    draw_fullscreen(
+    draw_pass(
         encoder,
         &format!("pass {pass_index} ({node_id})"),
         dst_view,
-        &overlay_pass.pipeline,
+        overlay_pass,
         &bind_group,
     );
 }

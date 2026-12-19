@@ -45,7 +45,7 @@ struct Args {
     /// Window or snapshot height in logical points.
     #[arg(long, default_value_t = 800)]
     height: u32,
-    /// Obsidian palette preset (`desktop`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
+    /// Obsidian palette preset (`desktop`, `ink`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
     #[arg(long, default_value = "desktop")]
     theme: String,
     /// Bottom studio drawer (`collapsed`, `graph`, `dopesheet`, `curve`).
@@ -68,6 +68,10 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
         Key::Text(t) if t == " " => {
             s.playing = !s.playing;
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("f") && !ev.mods.ctrl => {
+            s.focus_mode = !s.focus_mode;
             true
         }
         Key::Left => {
