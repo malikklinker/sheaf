@@ -3,6 +3,9 @@
 //! hairline-separated Naga inspector with non-destructive keyframing diamonds,
 //! collapsible Dopesheet, and interactive GPU `Shape` Blender F-Curve Graph Editor.
 
+#[path = "signal_editor.rs"]
+mod signal_editor;
+
 use crate::compositor::VIEWPORT_SLOT;
 use crate::state::{AnimDrawerMode, GRAPH_CARD_H, GRAPH_CARD_W, NodeParamTarget, StudioState};
 use crate::theme::StudioTheme;
@@ -113,6 +116,9 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .fill(t.bg)
         .child(header_strip(s));
 
+    if !s.live.status.is_empty() {
+        root = root.child(text(s.live.status.clone()).font(TS_MICRO).color(t.accent));
+    }
     if let Some(err) = s.document_error.as_ref().or(s.last_error.as_ref()) {
         let line = err.lines().next().unwrap_or(err.as_str()).to_string();
         root = root.child(
@@ -530,11 +536,25 @@ fn pass_graph_panel(s: &StudioState) -> El {
             let is_sel = s.selected_track.as_ref() == Some(tid);
             let kind_str = match &track.kind {
                 TrackKind::Curve(c) => format!("{}k", c.keys.len()),
+                TrackKind::Sampled(_) if signal_editor::output(s, tid).is_some() => {
+                    "fx".to_string()
+                }
                 TrackKind::Sampled(_) => "lut".to_string(),
             };
-            let val_now = track.eval(cur_t);
+            let val_now = s
+                .live
+                .values
+                .get(tid)
+                .copied()
+                .unwrap_or_else(|| track.eval(cur_t));
             let dur = s.graph.scene.duration;
-            let points: Vec<_> = (0..=32).map(|i| track.eval(dur * i as f64 / 32.)).collect();
+            let points: Vec<_> = if let Some(history) = s.live.history.get(tid) {
+                (0..33)
+                    .map(|i| history[i * (history.len() - 1) / 32])
+                    .collect()
+            } else {
+                (0..=32).map(|i| track.eval(dur * i as f64 / 32.)).collect()
+            };
             let lo = points.iter().copied().fold(f32::INFINITY, f32::min);
             let hi = points.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let preview = Shape::new().view_box(48., 16.).stroke(
@@ -571,7 +591,9 @@ fn pass_graph_panel(s: &StudioState) -> El {
                     .on_press(move |s: &mut StudioState| {
                         s.selected_track = Some(pick_tid.clone());
                         s.selected_key = Some(0);
-                        if s.drawer_mode == AnimDrawerMode::Collapsed {
+                        if s.drawer_mode == AnimDrawerMode::Signals {
+                            signal_editor::open_track(s, &pick_tid);
+                        } else if s.drawer_mode == AnimDrawerMode::Collapsed {
                             s.drawer_mode = AnimDrawerMode::Curve;
                         }
                     })
@@ -617,6 +639,17 @@ fn pass_graph_panel(s: &StudioState) -> El {
                     .center_y()
                     .justify_between()
                     .child(text("TRACKS").font(TS_SECTION).color(t.muted))
+                    .child(if s.graph.signals.is_some() {
+                        ghost_pill(
+                            t,
+                            "tracks-fx",
+                            "Signals",
+                            s.drawer_mode == AnimDrawerMode::Signals,
+                            signal_editor::open,
+                        )
+                    } else {
+                        el()
+                    })
                     .child(
                         text(format!("{}", s.graph.tracks.len()))
                             .font(TS_MICRO)
@@ -1074,7 +1107,16 @@ fn scalar_param_control(
         None => ("-".to_string(), false, None),
     };
     let anim_state = s.node_param_anim_state(node_id, &target);
-    let range = s.node_param_range(node_id, &target);
+    let generated = anim_state
+        .as_ref()
+        .and_then(|a| a.3.as_ref())
+        .and_then(|id| signal_editor::output(s, id))
+        .is_some();
+    let range = if generated {
+        None
+    } else {
+        s.node_param_range(node_id, &target)
+    };
 
     let mut name_row = row().key("p-name").center_y().gap(5.0);
     if let Some((is_track, on_key, is_sampled, _)) = &anim_state {
@@ -1099,7 +1141,7 @@ fn scalar_param_control(
     let can_step = cur_val
         .as_ref()
         .is_some_and(|v| v.as_f32().is_some() || matches!(v, ParamValue::Bool(_)));
-    if can_step {
+    if can_step && !generated {
         let n_dec = node_id.clone();
         let t_dec = target.clone();
         let n_inc = node_id.clone();
@@ -1154,8 +1196,7 @@ fn scalar_param_control(
                 .fill(t.accent.alpha(0.12))
                 .hover_fill(t.accent.alpha(0.22))
                 .on_press(move |s: &mut StudioState| {
-                    s.selected_track = Some(open_tid.clone());
-                    s.drawer_mode = AnimDrawerMode::Curve;
+                    signal_editor::open_track(s, &open_tid);
                 })
                 .child(text(format!("@{}", tid.0)).font(TS_MICRO).color(t.accent)),
         );
@@ -1333,7 +1374,24 @@ fn animation_drawer(s: &StudioState) -> El {
             |s| s.drawer_mode = AnimDrawerMode::Curve,
         ));
 
-    if mode == AnimDrawerMode::Graph {
+    if s.graph.signals.is_some() {
+        tabs = tabs.child(ghost_pill(
+            t,
+            "tab-signals",
+            "Signals",
+            mode == AnimDrawerMode::Signals,
+            signal_editor::open,
+        ));
+    }
+    if mode == AnimDrawerMode::Signals {
+        if let Some(p) = &s.graph.signals {
+            tabs = tabs.child(
+                text(format!("· {} ops · {} Hz", p.ops.len(), p.hz))
+                    .font(TS_MICRO)
+                    .color(t.subtext),
+            );
+        }
+    } else if mode == AnimDrawerMode::Graph {
         tabs = tabs.child(
             text(format!(
                 "· {} nodes · {wire_count} wires",
@@ -1361,7 +1419,19 @@ fn animation_drawer(s: &StudioState) -> El {
         .child(tabs);
 
     let mut right_tools = row().key("drawer-tools").center_y().gap(4.0);
-    if mode == AnimDrawerMode::Graph {
+    if mode == AnimDrawerMode::Signals {
+        if let Some(id) = &s.selected_track
+            && signal_editor::output(s, id).is_some()
+        {
+            right_tools = right_tools.child(handle_pill(
+                t,
+                "signal-root",
+                &format!("Output · {}", format_pass_subtitle(id.as_str(), 22)),
+                false,
+                signal_editor::open,
+            ));
+        }
+    } else if mode == AnimDrawerMode::Graph {
         right_tools = right_tools.child(handle_pill(t, "graph-reset", "Auto Layout", false, |s| {
             s.reset_graph_layout();
         }));
@@ -1442,11 +1512,15 @@ fn animation_drawer(s: &StudioState) -> El {
             }
             TrackKind::Sampled(sampled) => {
                 right_tools = right_tools.child(
-                    text(format!(
-                        "Python LUT · {} samples @ {:.0}Hz (read-only)",
-                        sampled.values.len(),
-                        sampled.fps
-                    ))
+                    text(if let Some(value) = s.live.values.get(&track.id) {
+                        format!("LIVE · {value:.4} · {:.0} Hz", sampled.fps)
+                    } else {
+                        format!(
+                            "Signal · {} samples @ {:.0}Hz (read-only)",
+                            sampled.values.len(),
+                            sampled.fps
+                        )
+                    })
                     .font(TS_MICRO)
                     .color(t.muted),
                 );
@@ -1461,6 +1535,7 @@ fn animation_drawer(s: &StudioState) -> El {
 
     let body = match mode {
         AnimDrawerMode::Graph => graph_editor_view(s),
+        AnimDrawerMode::Signals => signal_editor::view(s),
         AnimDrawerMode::Dopesheet => dopesheet_view(s),
         AnimDrawerMode::Curve => curve_editor_view(s),
         AnimDrawerMode::Collapsed => el(),
@@ -2152,7 +2227,15 @@ fn curve_editor_view(s: &StudioState) -> El {
     };
 
     let dur = s.graph.scene.duration.max(1e-3);
-    let (v_lo, v_hi) = s.track_display_bounds(track);
+    let history = s.live.history.get(&track.id);
+    let (v_lo, v_hi) = if let Some(h) = history {
+        let lo = h.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = h.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let pad = ((hi - lo) * 0.08).max(0.001);
+        (lo - pad, hi + pad)
+    } else {
+        s.track_display_bounds(track)
+    };
     let v_mid = 0.5 * (v_lo + v_hi);
     let v_span = (v_hi - v_lo).max(1e-4);
 
@@ -2203,7 +2286,9 @@ fn curve_editor_view(s: &StudioState) -> El {
     for i in 0..n_pts {
         let u = i as f32 / (n_pts - 1) as f32;
         let time = dur * f64::from(u);
-        curve_pts.push(to_vb(time, track.eval(time)));
+        let value =
+            history.map_or_else(|| track.eval(time), |h| h[i * (h.len() - 1) / (n_pts - 1)]);
+        curve_pts.push(to_vb(time, value));
     }
     let mut area_pts = Vec::with_capacity(n_pts + 2);
     area_pts.extend_from_slice(&curve_pts);
@@ -2214,8 +2299,14 @@ fn curve_editor_view(s: &StudioState) -> El {
         .stroke(curve_pts, 2.0, t.accent);
 
     // Playhead indicator & live sample dot.
-    let cur_t = s.current_sample().seconds();
-    let cur_v = track.eval(cur_t);
+    let cur_t = if history.is_some() {
+        dur
+    } else {
+        s.current_sample().seconds()
+    };
+    let cur_v = history
+        .and_then(|h| h.back().copied())
+        .unwrap_or_else(|| track.eval(cur_t));
     let [ph_x, ph_y] = to_vb(cur_t, cur_v);
     shape = shape
         .line(

@@ -8,6 +8,7 @@ pub mod curve;
 pub mod dsl;
 pub mod ir;
 pub mod param;
+pub mod signal;
 pub mod time;
 pub mod validate;
 

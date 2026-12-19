@@ -31,6 +31,7 @@ fn default_preview_scale() -> f32 {
 pub enum AnimDrawerMode {
     #[default]
     Collapsed,
+    Signals,
     Graph,
     Dopesheet,
     Curve,
@@ -39,6 +40,7 @@ pub enum AnimDrawerMode {
 impl AnimDrawerMode {
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
+            "signals" | "signal" => Self::Signals,
             "graph" | "nodes" | "dag" => Self::Graph,
             "dopesheet" | "dope" => Self::Dopesheet,
             "curve" | "fcurve" => Self::Curve,
@@ -49,7 +51,8 @@ impl AnimDrawerMode {
     pub fn next(self) -> Self {
         match self {
             Self::Collapsed => Self::Graph,
-            Self::Graph => Self::Dopesheet,
+            Self::Graph => Self::Signals,
+            Self::Signals => Self::Dopesheet,
             Self::Dopesheet => Self::Curve,
             Self::Curve => Self::Collapsed,
         }
@@ -141,6 +144,8 @@ pub struct StudioState {
     pub theme: StudioTheme,
 
     pub drawer_mode: AnimDrawerMode,
+    pub signal_focus: Option<usize>,
+    pub signal_socket: Option<(usize, usize)>,
     pub selected_track: Option<TrackId>,
     pub selected_key: Option<usize>,
     pub drag_target: Option<CurveDragTarget>,
@@ -148,6 +153,7 @@ pub struct StudioState {
     graph_drag_origin: Option<(NodeId, [f32; 2])>,
     pub switch_overrides: HashMap<NodeId, Option<usize>>,
     pub audio: StudioAudio,
+    pub live: crate::live::Live,
 
     pub last_pool_stats: PoolStats,
     pub last_pass_count: usize,
@@ -195,6 +201,7 @@ impl StudioState {
 
         let document_stamps = collect_stamps(&[scene_path.clone(), track_store_path(&scene_path)]);
         let mut state = Self {
+            live: Default::default(),
             scene_path,
             base_dir,
             source,
@@ -215,6 +222,8 @@ impl StudioState {
             inspect_node: None,
             theme,
             drawer_mode: AnimDrawerMode::Collapsed,
+            signal_focus: None,
+            signal_socket: None,
             selected_track,
             selected_key: Some(0),
             drag_target: None,
@@ -262,10 +271,66 @@ impl StudioState {
         (0.65 / self.graph.scene.fps.as_f64()).max(1e-3)
     }
 
+    /// Bake a candidate before touching the document or its undo history.
+    pub fn edit_signal(&mut self, index: usize, op: sheaf_graph::signal::Op) {
+        let mut candidate = self.editable_graph();
+        let Some(slot) = candidate
+            .signals
+            .as_mut()
+            .and_then(|p| p.ops.get_mut(index))
+        else {
+            return;
+        };
+        if *slot == op {
+            return;
+        }
+        *slot = op;
+        if let Err(error) = candidate.bake_signals() {
+            self.live.status = format!("Signal edit rejected • {error}");
+            return;
+        }
+        self.push_undo();
+        self.graph = candidate;
+        self.signal_socket = None;
+        if self.live.status.starts_with("Signal edit rejected") {
+            self.live.status.clear();
+        }
+        self.invalidate_edit();
+    }
+
     fn mark_edited(&mut self) {
+        if let Err(err) = self.graph.bake_signals() {
+            // A curve can introduce a division by zero downstream. Roll back
+            // the gesture instead of pairing invalid inputs with stale LUTs.
+            if let Some(previous) = self.undo_stack.pop() {
+                self.drag_target = None;
+                self.in_drag_undo = false;
+                self.restore_snapshot(previous);
+            }
+            self.live.status = format!("Signal edit rejected • {err}");
+            return;
+        }
+        self.invalidate_edit();
+    }
+
+    fn invalidate_edit(&mut self) {
+        self.live.reset();
         self.dirty = true;
         self.plan_revision = self.plan_revision.wrapping_add(1);
         self.scene_revision = self.scene_revision.wrapping_add(1);
+    }
+
+    // Derived LUTs can dwarf the editable sources. Rebuild them on restore
+    // rather than keeping up to MAX_UNDO full copies.
+    fn editable_graph(&self) -> Graph {
+        Graph {
+            scene: self.graph.scene.clone(),
+            signals: self.graph.signals.clone(),
+            tracks: self.graph.track_store().tracks,
+            nodes: self.graph.nodes.clone(),
+            audio: self.graph.audio.clone(),
+            output: self.graph.output.clone(),
+        }
     }
 
     fn push_undo(&mut self) {
@@ -273,7 +338,7 @@ impl StudioState {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(GraphSnapshot {
-            graph: self.graph.clone(),
+            graph: self.editable_graph(),
             selected_node: self.selected_node.clone(),
             selected_track: self.selected_track.clone(),
             selected_key: self.selected_key,
@@ -286,7 +351,7 @@ impl StudioState {
             return false;
         };
         self.redo_stack.push(GraphSnapshot {
-            graph: self.graph.clone(),
+            graph: self.editable_graph(),
             selected_node: self.selected_node.clone(),
             selected_track: self.selected_track.clone(),
             selected_key: self.selected_key,
@@ -300,7 +365,7 @@ impl StudioState {
             return false;
         };
         self.undo_stack.push(GraphSnapshot {
-            graph: self.graph.clone(),
+            graph: self.editable_graph(),
             selected_node: self.selected_node.clone(),
             selected_track: self.selected_track.clone(),
             selected_key: self.selected_key,
@@ -310,7 +375,13 @@ impl StudioState {
     }
 
     fn restore_snapshot(&mut self, snap: GraphSnapshot) {
-        self.graph = snap.graph;
+        let mut graph = snap.graph;
+        if let Err(error) = graph.bake_signals() {
+            self.live.status = format!("Cannot restore signals • {error}");
+            return;
+        }
+        self.graph = graph;
+        self.signal_socket = None;
         self.selected_node = snap.selected_node;
         self.selected_track = snap.selected_track;
         self.selected_key = snap.selected_key;
@@ -319,7 +390,7 @@ impl StudioState {
         if let Ok(compiled) = validate::compile(&self.graph, self.inspect_node.as_ref()) {
             self.compiled = compiled;
         }
-        self.mark_edited();
+        self.invalidate_edit();
     }
 
     fn clamp_selected_track_and_key(&mut self) {
@@ -419,7 +490,9 @@ impl StudioState {
     }
 
     pub fn poll_live_audio(&mut self) -> bool {
-        if self.graph.scene.mode == ExecutionMode::Stateful && self.audio.poll_live_input() {
+        if self.graph.scene.mode == ExecutionMode::Stateful
+            && self.audio.poll_live_input(self.live.microphone())
+        {
             self.scene_revision = self.scene_revision.wrapping_add(1);
             return true;
         }
@@ -443,10 +516,15 @@ impl StudioState {
     /// Active branch index for a [`NodeKind::Switch`] at the current playhead/override state.
     pub fn resolved_switch_index(&self, node_id: &NodeId) -> Option<usize> {
         let node = self.graph.node(node_id)?;
-        let tracks = self
+        let mut tracks = self
             .audio
             .is_live_input_active()
             .then(|| self.audio.live_tracks());
+        if !self.live.values.is_empty() {
+            tracks
+                .get_or_insert_with(HashMap::new)
+                .extend(self.live.values.clone());
+        }
         sheaf_engine::executor::switch_index(
             &self.graph,
             node,
@@ -660,6 +738,11 @@ impl StudioState {
         target: &NodeParamTarget,
     ) -> Option<(ParamValue, bool)> {
         if let Some(expr) = self.get_node_param_expr(node_id, target) {
+            if let ParamExpr::Track(id) = &expr
+                && let Some(value) = self.live.values.get(id)
+            {
+                return Some((ParamValue::Float(*value), true));
+            }
             let animated = !matches!(expr, ParamExpr::Const(_));
             return Some((
                 expr.eval_with_tracks(self.current_sample().seconds(), &self.graph.tracks),
@@ -861,6 +944,9 @@ impl StudioState {
         frac: f32,
         phase: rune::Phase,
     ) {
+        if phase != rune::Phase::Down && !self.in_drag_undo {
+            return;
+        }
         if phase == rune::Phase::Up && self.in_drag_undo {
             self.in_drag_undo = false;
         }

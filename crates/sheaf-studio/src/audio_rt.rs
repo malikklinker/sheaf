@@ -14,6 +14,72 @@ use std::path::Path;
 const AUDIO_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 
+/// A bounded in-memory snapshot of the actual interleaved device samples.
+/// Never splice two devices into one file or silently compact a ring overrun.
+pub(crate) struct MicrophoneTake {
+    rate: u32,
+    channels: u16,
+    generation: u64,
+    dropped: u64,
+    samples: Vec<f32>,
+    pub interruption: Option<&'static str>,
+}
+
+impl MicrophoneTake {
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    fn append(&mut self, samples: &[f32], generation: u64, dropped: u64) {
+        const MAX_SAMPLES: usize = 128 * 1024 * 1024 / size_of::<f32>();
+        if self.interruption.is_some() {
+            return;
+        }
+        if generation != self.generation {
+            self.interruption = Some("Microphone device changed");
+        } else if dropped != self.dropped {
+            self.interruption = Some("Microphone input overflowed");
+        } else if samples.len() > MAX_SAMPLES - self.samples.len() {
+            self.interruption = Some("Microphone capture reached 128 MiB");
+        } else if !samples.len().is_multiple_of(usize::from(self.channels))
+            || !samples.iter().all(|v| v.is_finite())
+        {
+            self.interruption = Some("Invalid microphone samples");
+        } else {
+            self.samples.extend_from_slice(samples);
+        }
+    }
+
+    /// IEEE float WAV with a fact chunk. Preserve the exact samples used by the analyzer.
+    pub fn write_wav(&self, mut writer: impl std::io::Write) -> std::io::Result<()> {
+        let data_bytes = (self.samples.len() * size_of::<f32>()) as u32;
+        let frames = self.samples.len() as u32 / u32::from(self.channels);
+        let block = self.channels * 4;
+        writer.write_all(b"RIFF")?;
+        writer.write_all(&(48 + data_bytes).to_le_bytes())?;
+        writer.write_all(b"WAVEfmt ")?;
+        writer.write_all(&16u32.to_le_bytes())?;
+        writer.write_all(&3u16.to_le_bytes())?;
+        writer.write_all(&self.channels.to_le_bytes())?;
+        writer.write_all(&self.rate.to_le_bytes())?;
+        writer.write_all(&(self.rate * u32::from(block)).to_le_bytes())?;
+        writer.write_all(&block.to_le_bytes())?;
+        writer.write_all(&32u16.to_le_bytes())?;
+        writer.write_all(b"fact")?;
+        writer.write_all(&4u32.to_le_bytes())?;
+        writer.write_all(&frames.to_le_bytes())?;
+        writer.write_all(b"data")?;
+        writer.write_all(&data_bytes.to_le_bytes())?;
+        #[cfg(target_endian = "little")]
+        writer.write_all(bytemuck::cast_slice(&self.samples))?;
+        #[cfg(target_endian = "big")]
+        for sample in &self.samples {
+            writer.write_all(&sample.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 /// Studio runtime audio state: pre-mixed timeline PCM playback + optional live mic analyzer.
 pub struct StudioAudio {
     pub waveform_peaks: Vec<f32>,
@@ -23,6 +89,7 @@ pub struct StudioAudio {
     was_playing: bool,
     cursor_frame: usize,
     live_input: Option<AudioInputStream>,
+    input_generation: u64,
     input_devices: Vec<AudioInputDevice>,
     selected_device_idx: usize,
     analyzer: LiveAudioAnalyzer,
@@ -39,6 +106,7 @@ impl Default for StudioAudio {
             was_playing: false,
             cursor_frame: 0,
             live_input: None,
+            input_generation: 0,
             input_devices: Vec::new(),
             selected_device_idx: 0,
             analyzer: LiveAudioAnalyzer::new(AUDIO_RATE),
@@ -209,6 +277,7 @@ impl StudioAudio {
         let stream =
             AudioInputStream::open(cfg).context("open OS microphone/audio input stream")?;
         self.analyzer = LiveAudioAnalyzer::new(stream.sample_rate());
+        self.input_generation = self.input_generation.wrapping_add(1);
         self.live_input = Some(stream);
         Ok(())
     }
@@ -219,9 +288,26 @@ impl StudioAudio {
         }
     }
 
+    pub(crate) fn begin_microphone_take(&self) -> Option<MicrophoneTake> {
+        let stream = self.live_input.as_ref()?;
+        // Unread samples from before the user pressed Record are not part of the take.
+        stream.clear();
+        Some(MicrophoneTake {
+            channels: stream.channels(),
+            rate: stream.sample_rate(),
+            generation: self.input_generation,
+            dropped: stream.dropped_samples(),
+            samples: Vec::new(),
+            interruption: None,
+        })
+    }
+
     /// Reads newly captured live samples into `LiveAudioAnalyzer`; returns `true` when updated.
-    pub fn poll_live_input(&mut self) -> bool {
+    pub fn poll_live_input(&mut self, mut take: Option<&mut MicrophoneTake>) -> bool {
         let Some(stream) = &self.live_input else {
+            if let Some(take) = take {
+                take.interruption = Some("Microphone stopped");
+            }
             return false;
         };
         let mut updated = false;
@@ -229,6 +315,13 @@ impl StudioAudio {
             let n = stream.try_read_samples(&mut self.live_scratch);
             if n == 0 {
                 break;
+            }
+            if let Some(take) = take.as_deref_mut() {
+                take.append(
+                    &self.live_scratch[..n],
+                    self.input_generation,
+                    stream.dropped_samples(),
+                );
             }
             self.analyzer.push_samples(
                 &self.live_scratch[..n],
@@ -246,5 +339,49 @@ impl StudioAudio {
 
     pub fn live_fft_256x2(&self) -> &[[f32; 4]] {
         self.analyzer.texture_256x2()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take() -> MicrophoneTake {
+        MicrophoneTake {
+            rate: 44100,
+            channels: 2,
+            generation: 7,
+            dropped: 3,
+            samples: Vec::new(),
+            interruption: None,
+        }
+    }
+
+    #[test]
+    fn microphone_wav_round_trips_the_input_stream() {
+        let mut take = take();
+        let samples = [0.12345678, -0.05, 1.0, 0.0];
+        take.append(&samples, 7, 3);
+        let mut bytes = Vec::new();
+        take.write_wav(&mut bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize + 8,
+            bytes.len()
+        );
+        let decoded = sheaf_engine::audio::decode_wav_bytes(&bytes).unwrap();
+        assert_eq!((decoded.sample_rate, decoded.channels), (44100, 2));
+        assert_eq!(decoded.stereo, samples);
+    }
+
+    #[test]
+    fn microphone_never_concatenates_discontinuous_samples() {
+        for (generation, dropped) in [(8, 3), (7, 4)] {
+            let mut take = take();
+            take.append(&[0.1, 0.2], 7, 3);
+            take.append(&[0.3, 0.4], generation, dropped);
+            take.append(&[0.5, 0.6], 7, 3);
+            assert!(take.interruption.is_some());
+            assert_eq!(take.samples, [0.1, 0.2]);
+        }
     }
 }
