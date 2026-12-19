@@ -70,18 +70,7 @@ eq = scene.typst(
 
 pre_bloom = scene.composite("pre_bloom", ring, [(eq, "over", 0.96)])
 
-bloom_h = scene.shader(
-    "bloom_h",
-    "shaders/bloom_h.wgsl",
-    inputs={"src": pre_bloom},
-    params={"threshold": 0.65, "knee": 0.45, "spread": 1.4},
-)
-bloom_v = scene.shader(
-    "bloom_v",
-    "shaders/bloom_v.wgsl",
-    inputs={"src": bloom_h},
-    params={"spread": 1.4, "intensity": 1.0},
-)
+bloom_v = scene.bloom("bloom", pre_bloom, threshold=0.65, spread=1.4)
 
 lit = scene.composite("lit", pre_bloom, [(bloom_v, "add", 0.52)])
 

@@ -623,6 +623,41 @@ class Scene:
         )
         return NodeRef(name)
 
+    def bloom(
+        self,
+        name: str,
+        src: NodeRef | str,
+        *,
+        threshold: Any = 0.68,
+        knee: Any = 0.45,
+        spread: Any = 1.4,
+        intensity: Any = 1.0,
+    ) -> NodeRef:
+        """Return a two-pass HDR halo layer for additive compositing."""
+        horizontal = self.shader(
+            f"{name}_h", "preset:bloom_h", inputs={"src": src},
+            params={"threshold": threshold, "knee": knee, "spread": spread},
+        )
+        return self.shader(
+            f"{name}_v", "preset:bloom_v", inputs={"src": horizontal},
+            params={"spread": spread, "intensity": intensity},
+        )
+
+    def trails(
+        self,
+        name: str,
+        src: NodeRef | str,
+        *,
+        decay: Any = 0.84,
+        drift: Any = 0.004,
+    ) -> NodeRef:
+        """Accumulate a drifting trail, seeded with the first input frame."""
+        prev = self.feedback(f"{name}_prev", name, init=src)
+        return self.shader(
+            name, "preset:trails", inputs={"cur": src, "prev": prev},
+            params={"decay": decay, "drift": drift},
+        )
+
     def composite(
         self,
         name: str,

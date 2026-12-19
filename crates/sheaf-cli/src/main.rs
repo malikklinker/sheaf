@@ -63,6 +63,8 @@ enum TemplateArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List embedded shader presets or print one preset's WGSL.
+    Presets { name: Option<String> },
     /// List available GPU / Vulkan adapters.
     Adapters {
         #[arg(long, value_enum, default_value_t = BackendArg::Vulkan)]
@@ -228,6 +230,20 @@ struct InspectOutput {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Presets { name } => {
+            use sheaf_engine::presets::{PREFIX, PRESETS, lookup};
+            if let Some(name) = name {
+                print!(
+                    "{}",
+                    lookup(name.strip_prefix(PREFIX).unwrap_or(&name))?.source
+                );
+            } else {
+                for preset in PRESETS {
+                    println!("{PREFIX}{:<16} {}", preset.name, preset.description);
+                }
+            }
+            Ok(())
+        }
         Command::Adapters { backend } => cmd_adapters(backend.into()),
         Command::Init {
             dir,
@@ -454,11 +470,9 @@ fn validate_scene_cpu(
                 inputs,
                 ..
             } => {
-                let full_path = base_dir.join(path);
-                let wgsl_src = std::fs::read_to_string(&full_path)
-                    .with_context(|| format!("read WGSL {}", full_path.display()))?;
+                let wgsl_src = sheaf_engine::presets::shader_source(base_dir, path)?;
                 let reflected = reflect_wgsl(&wgsl_src, entry.as_deref())
-                    .with_context(|| format!("reflect `{}` ({})", gnode.id, full_path.display()))?;
+                    .with_context(|| format!("reflect `{}` ({})", gnode.id, path))?;
                 validate_shader_wires(gnode.id.as_str(), inputs, &reflected)?;
                 shaders.push(InspectShaderEntry {
                     id: gnode.id.clone(),

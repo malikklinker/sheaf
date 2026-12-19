@@ -61,14 +61,8 @@ impl RenderEngine {
                 ..
             } = &node.kind
             {
-                let full_path = base_dir.join(path);
-                let source = std::fs::read_to_string(&full_path).with_context(|| {
-                    format!(
-                        "read WGSL shader `{}` for node `{}`",
-                        full_path.display(),
-                        node.id
-                    )
-                })?;
+                let source = crate::presets::shader_source(base_dir, path)
+                    .with_context(|| format!("load shader `{path}` for node `{}`", node.id))?;
                 let compiled_pass = self.cache.shared(
                     &self.device,
                     node.id.as_str(),

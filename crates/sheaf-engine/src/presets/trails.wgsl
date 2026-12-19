@@ -6,9 +6,6 @@ struct TrailParams {
     // @default(0.004)
     // @range(0.0, 0.03)
     drift: f32,
-    // @default(0.3)
-    // @range(0.0, 2.0)
-    onset: f32,
 }
 
 @group(0) @binding(0) var cur: texture_2d<f32>;

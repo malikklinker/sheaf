@@ -95,7 +95,7 @@ active = scene.switch("active", branch, cases=[harmonic, prism], default=harmoni
 if energy.max() > 0.7:
     glow = scene.shader(
         "glow",
-        "shaders/glow.wgsl",
+        "preset:glow",
         inputs={"src": active},
         params={
             "threshold": 0.78,

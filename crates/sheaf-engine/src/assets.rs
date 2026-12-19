@@ -13,6 +13,7 @@ pub fn watched_files(scene_path: &Path, base_dir: &Path, graph: &Graph) -> Vec<P
     }
     for node in &graph.nodes {
         match &node.kind {
+            NodeKind::Shader { path, .. } if path.starts_with(crate::presets::PREFIX) => {}
             NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
                 paths.push(base_dir.join(path));
             }

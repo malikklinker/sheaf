@@ -174,23 +174,12 @@ active_act = scene.switch(
 trail_prev = scene.feedback("trail_prev", "trail_accum", init=active_act)
 trail_accum = scene.shader(
     "trail_accum",
-    "shaders/trail_accum.wgsl",
+    "preset:trails",
     inputs={"cur": active_act, "prev": trail_prev},
-    params={"decay": trail_decay, "drift": 0.0035, "onset": onset},
+    params={"decay": trail_decay, "drift": 0.0035},
 )
 
-bloom_h = scene.shader(
-    "bloom_h",
-    "shaders/bloom_h.wgsl",
-    inputs={"src": trail_accum},
-    params={"threshold": 0.65, "knee": 0.45, "spread": 1.45},
-)
-bloom_v = scene.shader(
-    "bloom_v",
-    "shaders/bloom_v.wgsl",
-    inputs={"src": bloom_h},
-    params={"spread": 1.45, "intensity": 1.0},
-)
+bloom_v = scene.bloom("bloom", trail_accum, threshold=0.65, spread=1.45)
 
 hdr_lit = scene.composite("hdr_lit", trail_accum, [(bloom_v, "add", 0.50)])
 

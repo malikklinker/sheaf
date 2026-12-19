@@ -6,12 +6,12 @@ cam_orbit = anim(0.0 -> 6.2831853, 0.0s..24.0s, ease: linear)
 
 # 4x RGSS cone-traced volumetric accumulation + dense two-stage cascaded bloom
 hopf = shader("shaders/hopf_field.wgsl", iso_angle: iso_angle, cam_orbit: cam_orbit, filament_width: 0.020, membrane_glow: 0.36, exposure: 1.38)
-bloom_h1 = shader("shaders/bloom_h.wgsl", src: hopf, threshold: 0.72, knee: 0.45, spread: 1.0)
-bloom_v1 = shader("shaders/bloom_v.wgsl", src: bloom_h1, spread: 1.0, intensity: 1.0)
-bloom_h2 = shader("shaders/bloom_h.wgsl", src: bloom_v1, threshold: 0.0, knee: 0.05, spread: 2.8)
-bloom_v2 = shader("shaders/bloom_v.wgsl", src: bloom_h2, spread: 2.8, intensity: 1.0)
+bloom_h1 = shader("preset:bloom_h", src: hopf, threshold: 0.72, knee: 0.45, spread: 1.0)
+bloom_v1 = shader("preset:bloom_v", src: bloom_h1, spread: 1.0, intensity: 1.0)
+bloom_h2 = shader("preset:bloom_h", src: bloom_v1, threshold: 0.0, knee: 0.05, spread: 2.8)
+bloom_v2 = shader("preset:bloom_v", src: bloom_h2, spread: 2.8, intensity: 1.0)
 hdr_lit = composite(hopf, bloom_v1: add @ 0.32, bloom_v2: add @ 0.46)
-graded = shader("shaders/post_grade.wgsl", src: hdr_lit, chroma: 0.0014)
+graded = shader("preset:grade", src: hdr_lit, chroma: 0.0014)
 
 # Minimal Computer Modern LaTeX math overlays rendered via pdflatex + dvipng
 hopf_header = overlay("overlays/hopf_header.png", pos: [0.036, 0.044], scale: 0.56, opacity: 0.90)
