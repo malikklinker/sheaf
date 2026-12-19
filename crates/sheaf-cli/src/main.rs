@@ -165,6 +165,9 @@ enum Command {
     },
     /// Watch a .sheaf file and its shaders/overlays, re-rendering on edits.
     Watch {
+        /// Rebuild feedback history from frame zero after every watched edit.
+        #[arg(long)]
+        replay: bool,
         scene: PathBuf,
         #[arg(long, default_value_t = 0)]
         frame: u64,
@@ -311,6 +314,7 @@ fn main() -> Result<()> {
             },
         ),
         Command::Watch {
+            replay,
             scene,
             frame,
             output,
@@ -320,6 +324,7 @@ fn main() -> Result<()> {
             backend,
             allow_software,
         } => cmd_watch(
+            replay,
             &scene,
             frame,
             &output,
@@ -774,10 +779,11 @@ fn cmd_render_frame(
     let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
     let mut engine = RenderEngine::new(device, queue);
     let prepared = engine.prepare(&graph, base_dir, target.as_ref())?;
-    if replay {
-        engine.replay_before(&prepared, frame, 1.0)?;
-    }
-    let result = engine.render_prepared(&prepared, sample, 1.0)?;
+    let result = if replay {
+        engine.render_replayed(&prepared, frame, 1.0)?
+    } else {
+        engine.render_prepared(&prepared, sample, 1.0)?
+    };
     let pixels = read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
     write_png(output, result.size, &pixels)?;
 
@@ -862,6 +868,7 @@ fn cmd_render_range(
 }
 
 fn cmd_watch(
+    replay: bool,
     scene_path: &Path,
     frame: u64,
     output: &Path,
@@ -890,6 +897,7 @@ fn cmd_watch(
         if current != last_stamps {
             last_stamps = current;
             match try_watch_render(
+                replay,
                 &mut engine,
                 &mut slot,
                 scene_path,
@@ -913,6 +921,7 @@ fn cmd_watch(
 }
 
 fn try_watch_render(
+    replay: bool,
     engine: &mut RenderEngine,
     slot: &mut CaptureSlot,
     scene_path: &Path,
@@ -928,7 +937,12 @@ fn try_watch_render(
 
     let paths = watched_files(scene_path, base_dir, &graph);
     engine.invalidate_assets();
-    let result = engine.render_frame(&graph, base_dir, sample, target)?;
+    let prepared = engine.prepare(&graph, base_dir, target)?;
+    let result = if replay {
+        engine.render_replayed(&prepared, clamped_frame, 1.0)?
+    } else {
+        engine.render_prepared(&prepared, sample, 1.0)?
+    };
     let pixels = slot.read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
     write_png(output, result.size, &pixels)?;
     Ok(paths)

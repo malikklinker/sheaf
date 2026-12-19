@@ -506,6 +506,7 @@ impl Parser {
             })?;
 
         Ok(Graph {
+            signals: None,
             scene,
             tracks: self.tracks,
             audio: self.audio,

@@ -1,9 +1,9 @@
 //! Immutable execution plans and GPU pipeline preparation.
-use super::{RenderEngine, validate_shader_wires};
+use super::{FrameResult, RenderEngine, validate_shader_wires};
 use crate::pipeline::{
     COMPOSITE_WGSL, CompiledShaderPass, HDR_FORMAT, OUTPUT_FORMAT, OVERLAY_WGSL, TONEMAP_WGSL,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use sheaf_graph::{Graph, NodeId, NodeKind, validate};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 /// Validated schedule and shader pipelines for an immutable scene on one device.
 /// Prepare again after editing WGSL. Frame inputs and history remain on the engine.
 pub struct PreparedGraph<'a> {
+    identity: Arc<()>,
     pub(super) graph: Cow<'a, Graph>,
     pub(super) base_dir: Cow<'a, Path>,
     pub(super) device: wgpu::Device,
@@ -28,6 +29,7 @@ impl PreparedGraph<'_> {
     /// Retain an immutable snapshot across editor redraws without borrowing the document.
     pub fn into_owned(self) -> PreparedGraph<'static> {
         PreparedGraph {
+            identity: self.identity,
             graph: Cow::Owned(self.graph.into_owned()),
             base_dir: Cow::Owned(self.base_dir.into_owned()),
             device: self.device,
@@ -114,6 +116,7 @@ impl RenderEngine {
             .collect();
 
         Ok(PreparedGraph {
+            identity: Arc::new(()),
             graph: Cow::Borrowed(graph),
             base_dir: Cow::Borrowed(base_dir),
             device: self.device.clone(),
@@ -143,5 +146,90 @@ impl RenderEngine {
             }
         }
         Ok(())
+    }
+}
+
+/// History belongs to one immutable snapshot and resolution. Keep a token
+/// rather than a raw pointer so that a newly prepared plan can never alias it.
+pub(super) struct ReplayCursor {
+    identity: Arc<()>,
+    scale: f32,
+    frame: u64,
+}
+
+impl ReplayCursor {
+    fn next(&self, identity: &Arc<()>, frame: u64, scale: f32) -> Option<u64> {
+        (Arc::ptr_eq(&self.identity, identity) && self.scale == scale && self.frame < frame)
+            .then(|| self.frame + 1)
+    }
+}
+
+impl RenderEngine {
+    /// Render an arbitrary frame with the feedback it would have after sequential playback.
+    /// Forward seeks run only missing ticks. Backward or repeated seeks, new plans,
+    /// scale changes and calls to render_prepared invalidate the previous cursor.
+    /// This is synchronous and can cost O(frame) GPU passes per temporal source.
+    pub fn render_replayed(
+        &mut self,
+        prepared: &PreparedGraph<'_>,
+        frame: u64,
+        scale: f32,
+    ) -> Result<FrameResult> {
+        let scene = &prepared.compiled.scene;
+        ensure!(
+            frame < scene.fps.frame_count(scene.duration)?,
+            "replay frame {frame} is outside the scene"
+        );
+        ensure!(
+            !self.live_fft_uploaded
+                && self.stateful.live_tracks.is_empty()
+                && self.stateful.switch_overrides.is_empty(),
+            "clear live inputs and switch overrides before offline replay"
+        );
+        let resume = self
+            .replay_cursor
+            .take()
+            .and_then(|cursor| cursor.next(&prepared.identity, frame, scale));
+        if resume.is_none() {
+            self.reset_feedback();
+            // An earlier scene can leave a non-silent file-backed FFT on this engine.
+            if prepared.graph.audio.is_empty() {
+                self.clear_fft_texture();
+            }
+        }
+        if !prepared.compiled.feedback_sources.is_empty() {
+            for tick in resume.unwrap_or(0)..frame {
+                self.render_prepared(prepared, scene.fps.sample(tick), scale)
+                    .with_context(|| format!("replay frame {tick}"))?;
+            }
+        }
+        let result = self.render_prepared(prepared, scene.fps.sample(frame), scale)?;
+        self.replay_cursor = Some(ReplayCursor {
+            identity: prepared.identity.clone(),
+            scale,
+            frame,
+        });
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_only_matching_forward_seeks() {
+        let plan = Arc::new(());
+        let cursor = ReplayCursor {
+            identity: plan.clone(),
+            frame: 12,
+            scale: 1.0,
+        };
+        assert_eq!(cursor.next(&plan, 13, 1.0), Some(13));
+        assert_eq!(cursor.next(&plan, 50, 1.0), Some(13));
+        assert_eq!(cursor.next(&plan, 12, 1.0), None);
+        assert_eq!(cursor.next(&plan, 7, 1.0), None);
+        assert_eq!(cursor.next(&plan, 13, 0.5), None);
+        assert_eq!(cursor.next(&Arc::new(()), 13, 1.0), None);
     }
 }

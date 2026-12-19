@@ -325,6 +325,7 @@ mod tests {
     #[test]
     fn diamond_lifetimes_and_dead_node_pruning() {
         let graph = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: Vec::new(),
@@ -366,6 +367,7 @@ mod tests {
     #[test]
     fn detects_cycles_and_reports_chain() {
         let graph = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: Vec::new(),
@@ -391,6 +393,7 @@ mod tests {
             span: None,
         };
         let graph = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: vec![],
@@ -416,6 +419,7 @@ mod tests {
     #[test]
     fn cross_frame_feedback_loop_is_legal_and_latches_source() {
         let graph = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: Vec::new(),
@@ -452,6 +456,7 @@ mod tests {
     #[test]
     fn switch_schedules_branches_and_validates_unknown_tracks() {
         let missing_track = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: Vec::new(),
@@ -474,6 +479,7 @@ mod tests {
         assert!(matches!(err, GraphError::UnknownTrack { .. }));
 
         let valid = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: BTreeMap::new(),
             audio: Vec::new(),

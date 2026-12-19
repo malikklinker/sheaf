@@ -103,6 +103,7 @@ mod tests {
             init: None,
         };
         let mut graph = Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: Default::default(),
             audio: vec![],

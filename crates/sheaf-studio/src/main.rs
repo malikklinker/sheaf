@@ -10,6 +10,7 @@ const FAMILIES: (&str, &str) = ("DM Sans", "DM Sans");
 
 mod audio_rt;
 mod compositor;
+mod live;
 mod state;
 mod theme;
 mod ui;
@@ -22,7 +23,7 @@ use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{App, AppSpec, Compositor, Env, Key, KeyEvent, Runtime, Tx};
 use sheaf_engine::write_png;
 use sheaf_graph::NodeId;
-use state::StudioState;
+use state::{AnimDrawerMode, StudioState};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
     about = "Native Rune visual compositor for Sheaf"
 )]
 struct Args {
-    /// Path to a `.sheaf` pipeline file.
+    /// Scene file (.sheaf, .py, .json).
     #[arg(default_value = "examples/wave_interference/wave.sheaf")]
     scene: PathBuf,
     /// Initial frame to display.
@@ -52,7 +53,10 @@ struct Args {
     /// Studio palette preset (`oled`, `desktop`, `ink`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
     #[arg(long, default_value = "oled")]
     theme: String,
-    /// Bottom studio drawer (`collapsed`, `graph`, `dopesheet`, `curve`).
+    /// Focus the signal generated at this one-based line of the Python scene.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    source_line: Option<u32>,
+    /// Bottom studio drawer (`collapsed`, `graph`, `signals`, `dopesheet`, `curve`).
     #[arg(long)]
     drawer: Option<String>,
     /// Preview resolution scale factor (`0.25..=1.0`, e.g. `0.5` for half-res preview).
@@ -64,12 +68,103 @@ fn on_poll(s: &mut StudioState, dt: f64, _: &mut Tx) -> bool {
     let advanced = s.advance(dt);
     let reloaded = s.check_hot_reload();
     let live_audio = s.poll_live_audio();
+    let signals = s.poll_signals(dt).unwrap_or_else(|err| {
+        s.live.status = err.to_string();
+        true
+    });
+    if signals {
+        s.scene_revision = s.scene_revision.wrapping_add(1);
+    }
     s.sync_audio_playback();
-    advanced || reloaded || live_audio
+    advanced || reloaded || live_audio || signals
+}
+
+fn focus_source_line(s: &mut StudioState, line: u32) -> Result<()> {
+    let program = s
+        .graph
+        .signals
+        .as_ref()
+        .context("scene has no signal program")?;
+    let index = program
+        .instruction_at_line(line)
+        .with_context(|| format!("no signal generated at line {line}"))?;
+    s.signal_focus = Some(index);
+    s.signal_socket = None;
+    s.drawer_mode = AnimDrawerMode::Signals;
+    s.selected_track = program
+        .outputs
+        .iter()
+        .find(|&(_, &i)| i == index)
+        .map(|(id, _)| id.clone());
+    s.selected_key = None;
+    Ok(())
+}
+
+fn open_signal_source(s: &StudioState) -> Result<String> {
+    let program = s
+        .graph
+        .signals
+        .as_ref()
+        .context("scene has no signal program")?;
+    let index = s
+        .signal_focus
+        .filter(|&i| i < program.ops.len())
+        .or_else(|| {
+            s.selected_track
+                .as_ref()
+                .and_then(|t| program.outputs.get(t).copied())
+        })
+        .or_else(|| program.outputs.values().next().copied())
+        .context("select a signal first")?;
+    let line = program
+        .source_line(index)
+        .context("signal has no Python source line")?;
+    // The IR can supply line numbers only. The scene and editor are chosen by
+    // the user, and passed as literal arguments without shell interpretation.
+    let path = s.scene_path.canonicalize()?;
+    anyhow::ensure!(
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("py")),
+        "open the original Python scene to navigate to source"
+    );
+    let source = std::fs::read_to_string(&path)?;
+    let text = source
+        .lines()
+        .nth(line as usize - 1)
+        .context("source line no longer exists")?;
+    let preview = format!("{}:{line}   {}", path.display(), text.trim());
+    let editor = std::env::var_os("SHEAF_EDITOR").unwrap_or_else(|| "code".into());
+    let mut target = path.into_os_string();
+    target.push(format!(":{line}"));
+    let mut child = std::process::Command::new(editor)
+        .arg("--goto")
+        .arg(target)
+        .spawn()
+        .with_context(|| format!("{preview}  •  Set SHEAF_EDITOR to a --goto compatible editor"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(preview)
 }
 
 fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
+        Key::Function(4) if !ev.mods.alt && !ev.mods.cmd => {
+            let message = open_signal_source(s).unwrap_or_else(|err| err.to_string());
+            if s.live.has_take() {
+                // Keep the capture indicator visible until the take is saved.
+                eprintln!("{message}");
+            } else {
+                s.live.status = message;
+            }
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("c") && !ev.mods.ctrl => {
+            if let Err(err) = s.toggle_capture() {
+                s.live.status = err.to_string();
+            }
+            true
+        }
         Key::Text(t) if t == " " => {
             s.playing = !s.playing;
             true
@@ -195,7 +290,7 @@ fn render_headless_snap(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let state = StudioState::load(
+    let mut state = StudioState::load(
         args.scene,
         args.frame,
         args.node.map(NodeId),
@@ -205,6 +300,9 @@ fn main() -> Result<()> {
     )
     .context("load scene into sheaf-studio")?;
 
+    if let Some(line) = args.source_line {
+        focus_source_line(&mut state, line)?;
+    }
     if let Some(snap_path) = args.snap {
         return render_headless_snap(state, &snap_path, args.width, args.height);
     }

@@ -77,6 +77,7 @@ pub struct RenderEngine {
     cached_audio_mix: Option<(String, DecodedAudio)>,
     feedback_textures: HashMap<NodeId, FeedbackState>,
     last_rendered_frame: Option<u64>,
+    replay_cursor: Option<prepare::ReplayCursor>,
     stateful: StatefulContext,
 }
 
@@ -112,6 +113,7 @@ impl RenderEngine {
             cached_audio_mix: None,
             feedback_textures: HashMap::new(),
             last_rendered_frame: None,
+            replay_cursor: None,
             stateful: StatefulContext::default(),
         }
     }
@@ -183,6 +185,7 @@ impl RenderEngine {
     pub fn reset_feedback(&mut self) {
         self.feedback_textures.clear();
         self.last_rendered_frame = None;
+        self.replay_cursor = None;
     }
 
     /// Evaluates and executes the render graph at `sample` into a fresh `Rgba8UnormSrgb` texture.
@@ -224,6 +227,9 @@ impl RenderEngine {
             self.device == prepared.device,
             "prepared graph belongs to another GPU device"
         );
+        // A normal render (or a failed replay) breaks the seek provenance.
+        // render_replayed restores it only after the final frame succeeds.
+        self.replay_cursor = None;
         let graph = prepared.graph.as_ref();
         let base_dir = prepared.base_dir.as_ref();
         let compiled = &prepared.compiled;
