@@ -213,11 +213,9 @@ fn reflect_graph(graph: &Graph, base_dir: &Path) -> Result<HashMap<NodeId, Refle
             ..
         } = &node.kind
         {
-            let full_path = base_dir.join(path);
-            let wgsl = std::fs::read_to_string(&full_path)
-                .with_context(|| format!("read WGSL {}", full_path.display()))?;
+            let wgsl = sheaf_engine::presets::shader_source(base_dir, path)?;
             let refl = reflect_wgsl(&wgsl, entry.as_deref())
-                .with_context(|| format!("reflect `{}` ({})", node.id, full_path.display()))?;
+                .with_context(|| format!("reflect `{}` ({})", node.id, path))?;
             validate_shader_wires(node.id.as_str(), inputs, &refl)?;
             reflected.insert(node.id.clone(), refl);
         }

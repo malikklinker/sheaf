@@ -122,25 +122,25 @@ kerr = scene.shader(
 # Pass 2-5: Cascaded 19-tap Gaussian HDR bloom (tight core halo + wide atmospheric corona)
 bloom_h1 = scene.shader(
     "bloom_h1",
-    "shaders/bloom_h.wgsl",
+    "preset:bloom_h",
     inputs={"src": kerr},
     params={"threshold": 0.95, "knee": 0.45, "spread": 1.15},
 )
 bloom_v1 = scene.shader(
     "bloom_v1",
-    "shaders/bloom_v.wgsl",
+    "preset:bloom_v",
     inputs={"src": bloom_h1},
     params={"spread": 1.15, "intensity": 1.0},
 )
 bloom_h2 = scene.shader(
     "bloom_h2",
-    "shaders/bloom_h.wgsl",
+    "preset:bloom_h",
     inputs={"src": bloom_v1},
     params={"threshold": 0.0, "knee": 0.08, "spread": 4.2},
 )
 bloom_v2 = scene.shader(
     "bloom_v2",
-    "shaders/bloom_v.wgsl",
+    "preset:bloom_v",
     inputs={"src": bloom_h2},
     params={"spread": 4.2, "intensity": 1.0},
 )
@@ -148,13 +148,13 @@ bloom_v2 = scene.shader(
 # Pass 6-7: Cascaded 25-tap Panavision horizontal anamorphic lens streak
 streak_h1 = scene.shader(
     "streak_h1",
-    "shaders/anamorphic_streak.wgsl",
+    "preset:streak",
     inputs={"src": kerr},
     params={"threshold": 1.85, "knee": 0.45, "spread": 2.4, "cool_tint": 0.75},
 )
 streak_h2 = scene.shader(
     "streak_h2",
-    "shaders/anamorphic_streak.wgsl",
+    "preset:streak",
     inputs={"src": streak_h1},
     params={"threshold": 0.0, "knee": 0.1, "spread": 7.5, "cool_tint": 1.05},
 )
@@ -173,7 +173,7 @@ hdr_lit = scene.composite(
 # Pass 9: Radial chromatic dispersion, cinema vignette & shadow-only dithering
 out = scene.shader(
     "out",
-    "shaders/cinema_grade.wgsl",
+    "preset:cinema_grade",
     inputs={"src": hdr_lit},
     params={"chroma": 0.0020, "vignette": 0.28},
 )

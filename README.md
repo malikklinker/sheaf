@@ -24,7 +24,7 @@ Dependencies flow strictly downward (see [ARCHITECTURE.md](ARCHITECTURE.md) for 
 
 - `crates/sheaf-graph` — Pure CPU core: rational `FrameRate`/`Sample` time math, `FCurve` / `SampledTrack` tracks, IR (`ExecutionMode`, `NodeKind::Switch`, `NodeKind::Typst`, `AudioClip`), cycle/dead-node/lifetime compiler, and bidirectional `.sheaf` parser/formatter.
 - `crates/sheaf-engine` — Headless `wgpu` + `naga` execution engine, texture pool allocator, audio mixer & radix-2 FFT analyzer, `fontdue` Unicode kinetic text + cached `typst` rasterizer, and MP4 + AAC streamer.
-- `crates/sheaf-cli` — Developer & agent CLI (`init`, `validate`, `fmt`, `inspect`, `signals`, `sample`, `audio-analyze`, `render-frame`, `render-range`, `watch`, `export`, `adapters`).
+- `crates/sheaf-cli` — Developer & agent CLI (`init`, `presets`, `validate`, `fmt`, `inspect`, `signals`, `sample`, `audio-analyze`, `render-frame`, `render-range`, `watch`, `export`, `adapters`).
 - `crates/sheaf-studio` — Native Rune GPU compositor workstation with Pass Graph drawer, half-res preview (`1×`/`½×`), Dopesheet + waveform lane, GPU F-Curve Editor, live Mic device selector, and headless `--snap` renderer.
 - `python/sheaf.py` — Stdlib-only Python SDK compiling procedural scenes, audio feature tracks, & ODE solvers directly to Sheaf IR.
 
@@ -61,6 +61,43 @@ Or scaffold a new `.sheaf` project:
 cargo run -p sheaf-cli -- init my_visual --template wave
 cargo run -p sheaf-cli -- watch my_visual/scene.sheaf --output out/preview.png
 ```
+
+## Shader presets
+
+Studio and the CLI embed seven WGSL passes. Use `preset:` in any shader path, including Python, JSON and `.sheaf` scenes. Studio exposes the same parameters and keyframes as it does for local shaders.
+
+```sheaf
+scene 1280x720 @ 60fps, duration 6s
+base = shader("field.wgsl")
+halo = shader("preset:glow", src: base, radius: 5.0)
+lit = composite(base, halo: add @ 0.5)
+out = shader("preset:grade", src: lit)
+```
+
+| Preset | Output | Controls |
+| --- | --- | --- |
+| `glow` | Radial halo in one pass | threshold, radius, intensity |
+| `bloom_h` | Horizontal highlight blur | threshold, knee, spread |
+| `bloom_v` | Vertical blur of the horizontal pass | spread, intensity |
+| `streak` | Horizontal lens streaks | threshold, knee, spread, cool_tint |
+| `trails` | Current frame with fading feedback | decay, drift |
+| `grade` | RGB dispersion with shadow dithering | chroma |
+| `cinema_grade` | Dispersion and darkened corners | chroma, vignette |
+
+All passes take `src` except `trails`, which takes `cur` and `prev`. Add glow, bloom or streak layers back over the source in linear HDR. Set the horizontal bloom threshold to zero to blur the whole image. These passes output opaque RGB.
+
+In Python, `scene.trails` creates the feedback node and `scene.bloom` wires both blur directions. Numeric arguments also accept tracks.
+
+```python
+echo = scene.trails("echo", base, decay=0.88)
+halo = scene.bloom("halo", echo, threshold=0.65, spread=1.6)
+lit = scene.composite("lit", echo, [(halo, "add", 0.5)])
+out = scene.shader("out", "preset:cinema_grade", inputs={"src": lit})
+```
+
+The helpers reserve `echo_prev`, `echo`, `halo_h` and `halo_v` in this example. Use `--replay` for stills with accumulated trails.
+
+Run `sheaf-cli presets` to list the library. To customize a pass, run `sheaf-cli presets glow > my_glow.wgsl` in the scene directory and change its shader path to `my_glow.wgsl`. Studio watches the local copy for edits.
 
 ## Rendering feedback scenes
 

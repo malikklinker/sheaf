@@ -1,5 +1,6 @@
 """Exercise feedback, replay, MP4 trimming and switch pruning with Mesa software GL."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -98,8 +99,51 @@ struct V { @builtin(position) pos: vec4f, @location(0) color: vec3f }
     assert (root / "strips.png").read_bytes() == (root / "reference.png").read_bytes()
 
 
+def check_presets(cli: Path, root: Path) -> None:
+    """A preset graph must render identically after exporting its passes to disk."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+    from sheaf import Scene
+
+    (root / "spot.wgsl").write_text("""
+@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+    let spot = select(0., 4., distance(uv, vec2f(0.3, 0.6)) < 0.1);
+    return vec4f(spot, spot, spot, 1.);
+}
+""")
+    scene = Scene(width=64, height=64, fps=24, duration=1)
+    source = scene.shader("spot", "spot.wgsl")
+    trails = scene.trails("echo", source)
+    bloom = scene.bloom("halo", trails, spread=1.2)
+    glow = scene.shader("glow", "preset:glow", inputs={"src": trails})
+    streak = scene.shader("flare", "preset:streak", inputs={"src": trails})
+    lit = scene.composite("lit", trails, [(layer, "add") for layer in (bloom, glow, streak)])
+    grade = scene.shader("grade", "preset:grade", inputs={"src": lit})
+    out = scene.shader("out", "preset:cinema_grade", inputs={"src": grade})
+    graph = scene.to_ir(out)
+
+    def render(label: str) -> bytes:
+        (root / "fx.json").write_text(json.dumps(graph))
+        subprocess.run([cli, "render-frame", "fx.json", "--backend", "gl", "--allow-software",
+                        "--frame", "1", "--replay", "--output", label + ".png"],
+                       cwd=root, check=True)
+        return (root / (label + ".png")).read_bytes()
+
+    embedded = render("embedded")
+    graph["output"] = source.id
+    assert embedded != render("unprocessed")
+    graph["output"] = out.id
+    for node in graph["nodes"]:
+        shader = node["kind"].get("Shader")
+        if shader and shader["path"].startswith("preset:"):
+            name = shader["path"].removeprefix("preset:")
+            shader["path"] = name + ".wgsl"
+            (root / shader["path"]).write_bytes(subprocess.check_output([cli, "presets", name]))
+    assert embedded == render("exported")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))
         check_switch(Path(sys.argv[1]).resolve(), Path(directory))
         check_ribbons(Path(sys.argv[1]).resolve(), Path(directory))
+        check_presets(Path(sys.argv[1]).resolve(), Path(directory))

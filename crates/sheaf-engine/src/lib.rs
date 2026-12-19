@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod loader;
 pub mod pipeline;
 pub mod pool;
+pub mod presets;
 pub mod reflect;
 pub mod text;
 
