@@ -81,7 +81,7 @@ impl StudioTheme {
                 text: hex("#f1f4f6"),
                 subtext: hex("#b8bfc5"),
                 muted: hex("#929aa2"),
-                accent: hex("#94dce8"),
+                accent: hex("#c4adf5"),
                 danger: hex("#ff8093"),
             },
             "ink" => Self {

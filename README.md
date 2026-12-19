@@ -82,7 +82,7 @@ Studio scrubbing resets feedback on nonsequential jumps. Replay uses the scene t
 
 ## Trefoil knot
 
-[Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio defaults to **OLED**, with black panels and pale cyan highlights. Use `--theme desktop` to follow the desktop palette or `--theme ink` for the earlier amber theme. Press **F** to focus on the canvas.
+[Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio defaults to **OLED**, with black panels and lavender highlights. Use `--theme desktop` to follow the desktop palette or `--theme ink` for the earlier amber theme. Press **F** to focus on the canvas.
 
 ![Trefoil knot in Studio](docs/previews/trefoil-studio.png)
 
@@ -103,4 +103,4 @@ Also check [`examples/procedural_switch/`](examples/procedural_switch/scene.py) 
 
 Bundled Unicode math text rendering uses `assets/DejaVuSans.ttf`; see [`assets/DejaVuSans-LICENSE.txt`](assets/DejaVuSans-LICENSE.txt) for its license terms.
 
-Studio bundles IBM Plex Sans and IBM Plex Mono under the [SIL Open Font License](assets/plex/OFL.txt). The interface fonts do not affect rendered scenes.
+Studio bundles DM Sans under the [SIL Open Font License](assets/dm-sans/OFL.txt). The interface font does not affect rendered scenes.

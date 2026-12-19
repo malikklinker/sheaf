@@ -19,8 +19,8 @@ const TS_SECTION: TextStyle = TextStyle::new(11.5, 600.0);
 const TS_ROW: TextStyle = TextStyle::new(14.0, 500.0);
 const TS_LABEL: TextStyle = TextStyle::new(13.0, 500.0);
 const TS_BTN: TextStyle = TextStyle::new(12.5, 500.0);
-const TS_MONO: TextStyle = TextStyle::new(12.0, 400.0).mono();
-const TS_MICRO: TextStyle = TextStyle::new(11.0, 400.0).mono();
+const TS_DETAIL: TextStyle = TextStyle::new(12.5, 500.0);
+const TS_MICRO: TextStyle = TextStyle::new(11.5, 450.0);
 
 const CURVE_VB_W: f32 = 840.0;
 const CURVE_VB_H: f32 = 172.0;
@@ -30,7 +30,7 @@ fn accent_fg(t: &StudioTheme) -> Color {
     if lum > 0.36 { t.bg } else { Color::WHITE }
 }
 
-/// Replaces math glyphs absent from typical UI monospace faces and caps subtitle width.
+/// Replaces math glyphs absent from some UI fonts and caps subtitle width.
 fn format_pass_subtitle(raw: &str, max_chars: usize) -> String {
     let cleaned = raw
         .replace('∨', "v")
@@ -230,7 +230,7 @@ fn header_strip(s: &StudioState) -> El {
                 .on_press(|s: &mut StudioState| s.set_inspect_node(None))
                 .child(
                     text(format!("{}   ×", format_pass_subtitle(&insp.0, 14)))
-                        .font(TS_MONO)
+                        .font(TS_DETAIL)
                         .color(t.accent),
                 ),
         );
@@ -764,7 +764,7 @@ fn inspector_panel(s: &StudioState) -> El {
                             .on_press(move |s: &mut StudioState| {
                                 s.selected_node = pick_base.clone();
                             })
-                            .child(text(base.0.clone()).font(TS_MONO).color(t.text))
+                            .child(text(base.0.clone()).font(TS_DETAIL).color(t.text))
                             .child(text("select →").font(TS_MICRO).color(t.muted)),
                     );
 
@@ -796,7 +796,7 @@ fn inspector_panel(s: &StudioState) -> El {
                                                 })
                                                 .child(
                                                     text(format!("L{idx} · {}", layer.source))
-                                                        .font(TS_MONO)
+                                                        .font(TS_DETAIL)
                                                         .color(t.text),
                                                 ),
                                         )
@@ -1050,7 +1050,11 @@ fn inspector_panel(s: &StudioState) -> El {
                 .center_y()
                 .justify_between()
                 .child(text("INSPECTOR").font(TS_SECTION).color(t.muted))
-                .child(text(s.selected_node.0.clone()).font(TS_MONO).color(t.text)),
+                .child(
+                    text(s.selected_node.0.clone())
+                        .font(TS_DETAIL)
+                        .color(t.text),
+                ),
         )
         .child(body)
 }
@@ -1089,7 +1093,7 @@ fn scalar_param_control(
 
     let mut right_row = row().key("p-right").center_y().gap(4.0).child(
         text(value_str)
-            .font(TS_MONO)
+            .font(TS_DETAIL)
             .color(if is_anim { t.accent } else { t.subtext }),
     );
     let can_step = cur_val
@@ -2338,7 +2342,7 @@ fn transport_bar(s: &StudioState) -> El {
     let time_s = s.current_sample().seconds();
     let total_s = s.graph.scene.duration;
     let timecode = format!(
-        "{:>5} / {}   ·   {:.3}s / {:.2}s",
+        "{} / {}   ·   {:.3}s / {:.2}s",
         s.frame,
         s.total_frames.saturating_sub(1),
         time_s,
@@ -2460,7 +2464,8 @@ fn transport_bar(s: &StudioState) -> El {
         .child(
             text(timecode)
                 .key("timecode")
-                .font(TS_MONO)
+                .w(184.)
+                .font(TS_DETAIL)
                 .color(t.subtext),
         )
 }
@@ -2519,7 +2524,7 @@ fn kv_section(t: &StudioTheme, title: &str, body_text: &str) -> El {
         .w_full()
         .gap(4.0)
         .child(text(title.to_string()).font(TS_SECTION).color(t.muted))
-        .child(text(body_text.to_string()).font(TS_MONO).color(t.subtext))
+        .child(text(body_text.to_string()).font(TS_DETAIL).color(t.subtext))
 }
 
 fn h_divider(t: &StudioTheme) -> El {
@@ -2574,5 +2579,5 @@ fn mini_step(
         .fill(t.elevated)
         .hover_fill(t.overlay)
         .on_press(on_click)
-        .child(text(label.to_string()).font(TS_MONO).color(t.text))
+        .child(text(label.to_string()).font(TS_DETAIL).color(t.text))
 }

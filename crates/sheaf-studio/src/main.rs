@@ -4,11 +4,9 @@
 //! complete studio screenshot (UI chrome + zero-copy `sheaf-engine` viewport)
 //! headlessly when `--snap <path.png>` is supplied.
 
-const FONTS: &[&[u8]] = &[
-    include_bytes!("../../../assets/plex/IBMPlexSans.ttf"),
-    include_bytes!("../../../assets/plex/IBMPlexMono-Regular.ttf"),
-];
-const FAMILIES: (&str, &str) = ("IBM Plex Sans", "IBM Plex Mono");
+const FONTS: &[&[u8]] = &[include_bytes!("../../../assets/dm-sans/DMSans.ttf")];
+// Both Rune font slots use proportional text, including numeric readouts.
+const FAMILIES: (&str, &str) = ("DM Sans", "DM Sans");
 
 mod audio_rt;
 mod compositor;
