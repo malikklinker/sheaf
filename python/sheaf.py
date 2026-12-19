@@ -9,6 +9,7 @@ without ever attempting to rewrite Python source.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import cmath
 from dataclasses import dataclass
 from fractions import Fraction
@@ -52,9 +53,13 @@ def _param_const(val: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported constant param value: {val!r}")
 
 
-def _to_param_expr(val: Any) -> dict[str, Any]:
+def _to_param_expr(scene, val: Any) -> dict[str, Any]:
+    if isinstance(val, Signal) and val._scene is not scene:
+        raise ValueError("cannot bind a signal from a different scene")
     if isinstance(val, TrackHandle):
         return {"Track": val.id}
+    if isinstance(val, Signal):
+        return {"Track": val._scene._publish(val)}
     if isinstance(val, dict) and any(
         k in val for k in ("Const", "Anim", "Keyframes", "Curve", "Track")
     ):
@@ -62,47 +67,23 @@ def _to_param_expr(val: Any) -> dict[str, Any]:
     return _param_const(val)
 
 
-def _fritsch_carlson_slopes(xs: list[float], ys: list[float]) -> list[float]:
-    n = len(xs)
-    if n <= 1:
-        return [0.0] * n
-    d = []
-    for i in range(n - 1):
-        dx = max(xs[i + 1] - xs[i], 1e-9)
-        d.append((ys[i + 1] - ys[i]) / dx)
-    m = [0.0] * n
-    for i in range(1, n - 1):
-        if d[i - 1] * d[i] > 0.0:
-            w1 = 2.0 * (xs[i + 1] - xs[i]) + (xs[i] - xs[i - 1])
-            w2 = (xs[i + 1] - xs[i]) + 2.0 * (xs[i] - xs[i - 1])
-            m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
-        else:
-            m[i] = 0.0
-    m[0] = 0.0
-    m[-1] = 0.0
-    for i in range(n - 1):
-        if abs(d[i]) < 1e-12:
-            m[i] = 0.0
-            m[i + 1] = 0.0
-        else:
-            a = m[i] / d[i]
-            b = m[i + 1] / d[i]
-            h = math.hypot(a, b)
-            if h > 3.0:
-                tau = 3.0 / h
-                m[i] = tau * a * d[i]
-                m[i + 1] = tau * b * d[i]
-    return m
-
-
-def _effective_handles(keys: list[dict[str, Any]], slopes: list[float], idx: int) -> tuple[list[float], list[float]]:
+def _effective_handles(keys: list[dict[str, Any]], idx: int) -> tuple[list[float], list[float]]:
     n = len(keys)
     k = keys[idx]
-    prev_dt = max(k["time"] - keys[idx - 1]["time"], 1e-4) if idx > 0 else 0.5
-    next_dt = max(keys[idx + 1]["time"] - k["time"], 1e-4) if idx + 1 < n else 0.5
+    prev_dt = max(k["time"] - keys[idx - 1]["time"], 1e-5) if idx > 0 else 0.5
+    next_dt = max(keys[idx + 1]["time"] - k["time"], 1e-5) if idx + 1 < n else 0.5
     mode = k.get("handle_mode", "auto")
     if mode == "auto":
-        m = slopes[idx]
+        # Match FCurve::effective_handles in sheaf-graph. Only adjacent
+        # secants affect a key, with flat endpoints and local extrema.
+        m = 0.0
+        if 0 < idx < n - 1:
+            left = (k["value"] - keys[idx - 1]["value"]) / prev_dt
+            right = (keys[idx + 1]["value"] - k["value"]) / next_dt
+            if left * right > 0.0:
+                w1 = 2.0 * next_dt + prev_dt
+                w2 = next_dt + 2.0 * prev_dt
+                m = (w1 + w2) / (w1 / left + w2 / right)
         return [-prev_dt / 3.0, -m * prev_dt / 3.0], [next_dt / 3.0, m * next_dt / 3.0]
     if mode == "vector":
         in_h = (
@@ -134,13 +115,11 @@ def _eval_fcurve(curve: dict[str, Any], time: float) -> float:
     if time >= keys[-1]["time"]:
         return float(keys[-1]["value"])
 
-    idx = 0
-    for i in range(len(keys) - 1):
-        if keys[i]["time"] <= time <= keys[i + 1]["time"]:
-            idx = i
-            break
-
+    idx = bisect_left(keys, time, key=lambda k: k["time"]) - 1
     k0, k1 = keys[idx], keys[idx + 1]
+    # The destination key takes effect even when the segment is a hold.
+    if abs(time - k1["time"]) <= 1e-12:
+        return float(k1["value"])
     interp = k0.get("interp", "bezier")
     if interp == "hold":
         return float(k0["value"])
@@ -149,11 +128,8 @@ def _eval_fcurve(curve: dict[str, Any], time: float) -> float:
         u = (time - k0["time"]) / dt
         return float(k0["value"] + (k1["value"] - k0["value"]) * u)
 
-    xs = [float(k["time"]) for k in keys]
-    ys = [float(k["value"]) for k in keys]
-    slopes = _fritsch_carlson_slopes(xs, ys)
-    _, h0_out = _effective_handles(keys, slopes, idx)
-    h1_in, _ = _effective_handles(keys, slopes, idx + 1)
+    _, h0_out = _effective_handles(keys, idx)
+    h1_in, _ = _effective_handles(keys, idx + 1)
 
     p0x, p0y = float(k0["time"]), float(k0["value"])
     p3x, p3y = float(k1["time"]), float(k1["value"])
@@ -205,7 +181,7 @@ def _eval_sampled(track: dict[str, Any], time: float) -> float:
         return 0.0
     fps = float(track.get("fps", 60.0))
     start = float(track.get("start", 0.0))
-    if len(vals) == 1 or fps <= 0.0:
+    if len(vals) == 1 or not math.isfinite(fps) or fps <= 0.0:
         return float(vals[0])
     pos = (time - start) * fps
     if pos <= 0.0:
@@ -225,12 +201,80 @@ class NodeRef:
     id: str
 
 
-class TrackHandle:
+class Signal:
+    """A scalar instruction in a Scene. Evaluation belongs to the Rust runtime."""
+
+    def __init__(self, scene: "Scene", index: int):
+        self._scene = scene
+        self.index = index
+
+    def _binary(self, op, other, reverse=False):
+        a, b = self.index, self._scene._operand(other)
+        return self._scene._op({op: [b, a] if reverse else [a, b]})
+
+    def __add__(self, x): return self._binary("Add", x)
+    def __radd__(self, x): return self + x
+    def __sub__(self, x): return self._binary("Sub", x)
+    def __rsub__(self, x): return self._binary("Sub", x, True)
+    def __mul__(self, x): return self._binary("Mul", x)
+    def __rmul__(self, x): return self * x
+    def __truediv__(self, x): return self._binary("Div", x)
+    def __rtruediv__(self, x): return self._binary("Div", x, True)
+    def __pow__(self, x): return self._binary("Pow", x)
+    def __mod__(self, x): return self._binary("Mod", x)
+    def __neg__(self): return self * -1
+    def __abs__(self): return self._scene._op({"Abs": self.index})
+    def sin(self): return self._scene._op({"Sin": self.index})
+    def cos(self): return self._scene._op({"Cos": self.index})
+    def exp(self): return self._scene._op({"Exp": self.index})
+    def floor(self): return self._scene._op({"Floor": self.index})
+    def integrate(self): return self._scene._op({"Integrate": self.index})
+    def derivative(self): return self._scene._op({"Derivative": self.index})
+    def threshold(self, level): return self._scene._op({"Threshold": [self.index, level]})
+    def trigger(self, level): return self._scene._op({"Trigger": [self.index, level]})
+    def decay(self, seconds): return self._scene._op({"Decay": [self.index, seconds]})
+    def smooth(self, seconds): return self._scene._op({"Smooth": [self.index, seconds]})
+    def highpass(self, seconds): return self - self.smooth(seconds)
+    def hold(self, gate): return self._binary("Hold", gate)
+
+    def delay(self, seconds):
+        ticks = round(seconds * self._scene.signal_hz)
+        if ticks < 1:
+            raise ValueError("delay must span at least one tick")
+        return self._scene._op({"Delay": [self.index, ticks]})
+
+    def spring(self, stiffness=100.0, damping=15.0):
+        return self._scene._op({"Spring": [self.index, stiffness, damping]})
+
+    def clamp(self, low, high):
+        return self._binary("Max", low)._binary("Min", high)
+
+    def remap(self, low, high, out_low, out_high):
+        return (self - low) / (high - low) * (out_high - out_low) + out_low
+
+    def quantize(self, step):
+        return (self / step).floor() * step
+
+    def named(self, name):
+        scene = self._scene
+        if not name or name in scene.tracks or name in scene._outputs:
+            raise ValueError(f"duplicate or empty signal name: {name!r}")
+        scene._outputs[name] = self.index
+        return self
+
+
+class TrackHandle(Signal):
     """Handle to a named first-class animation track inside a [`Scene`]."""
 
     def __init__(self, scene: "Scene", track_id: str) -> None:
         self._scene = scene
         self.id = track_id
+
+    @property
+    def index(self):
+        if self.id not in self._scene._sources:
+            self._scene._sources[self.id] = self._scene._op({"Track": self.id}).index
+        return self._scene._sources[self.id]
 
     def eval(self, time: float) -> float:
         """Evaluate the track (including any GUI `.tracks.json` override) at `time`."""
@@ -364,9 +408,18 @@ class Scene:
         duration: float = 6.0,
         mode: str = "timeline",
         script_path: str | Path | None = None,
+        signal_hz: int = 120,
     ) -> None:
         if mode not in ("timeline", "stateful"):
             raise ValueError(f"mode must be 'timeline' or 'stateful', got {mode!r}")
+        if not isinstance(signal_hz, int) or not 1 <= signal_hz <= 4096:
+            raise ValueError("invalid signal_hz")
+        self.signal_hz = signal_hz
+        self._ops = []
+        self._locations = []
+        self._source_lines = []
+        self._sources = {}
+        self._outputs = {}
         self.width = int(width)
         self.height = int(height)
         self.fps_ir = _rational_fps(fps)
@@ -380,7 +433,8 @@ class Scene:
         self._audio_cache: dict[Path, tuple[int, list[float]]] = {}
 
         source = Path(script_path) if script_path else Path(sys.argv[0])
-        self._base_dir = source.resolve().parent
+        self._script = source.resolve()
+        self._base_dir = self._script.parent
         sidecar = Path(f"{source}.tracks.json")
         if sidecar.exists():
             try:
@@ -389,9 +443,78 @@ class Scene:
             except (OSError, json.JSONDecodeError):
                 self._sidecar_tracks = {}
 
+    def _op(self, op):
+        frame = sys._getframe(1)
+        while frame.f_back and frame.f_code.co_filename == __file__:
+            frame = frame.f_back
+        self._locations.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}")
+        # Limit Studio navigation to the open script. For an imported helper,
+        # use the scene's call site and retain the helper location in DOT.
+        while frame and Path(frame.f_code.co_filename).resolve() != self._script:
+            frame = frame.f_back
+        self._source_lines.append(frame.f_lineno if frame else None)
+        self._ops.append(op)
+        return Signal(self, len(self._ops) - 1)
+
+    def _operand(self, value):
+        if isinstance(value, Signal):
+            if value._scene is not self:
+                raise ValueError("cannot mix signals from different scenes")
+            return value.index
+        return self._op({"Const": float(value)}).index
+
+    @property
+    def time(self):
+        return self._op("Time")
+
+    def noise(self, seed: int):
+        return self._op({"Noise": seed})
+
+    def _publish(self, signal):
+        for name, index in self._outputs.items():
+            if index == signal.index:
+                return name
+        name = f"_signal_{signal.index}"
+        signal.named(name)
+        return name
+
+    def input(self, name, default=0.0):
+        """Expose a named external input with a deterministic fallback."""
+        return self._op({"Input": [name, [float(default)]]}).named(name)
+
+    def replay(self, path):
+        """Install recorded scalar inputs and optional sibling WAV on the timeline."""
+        take = self._base_dir / path
+        data = json.loads(take.read_text(encoding="utf-8"))
+        if data["version"] != 1 or data["hz"] != self.signal_hz:
+            raise ValueError("incompatible recording version or tick rate")
+        inputs = {op["Input"][0]: op["Input"] for op in self._ops
+                  if isinstance(op, dict) and "Input" in op}
+        if not inputs or inputs.keys() != data["inputs"].keys():
+            raise ValueError("recording inputs differ from this scene")
+        if len({len(v) for v in data["inputs"].values()}) != 1:
+            raise ValueError("unequal recording lengths")
+        for name, samples in data["inputs"].items():
+            if not samples or not all(math.isfinite(x) for x in samples):
+                raise ValueError(f"invalid samples for {name}")
+        audio = data.get("audio")
+        if audio is not None:
+            if (not isinstance(audio, str) or any(c in audio for c in "/\\:\0")
+                    or Path(audio).suffix.lower() != ".wav"):
+                raise ValueError("recording audio must be a sibling WAV filename")
+            wav = take.parent / audio
+            if wav.is_symlink() or not wav.is_file():
+                raise ValueError("recording audio must be a regular sibling WAV file")
+            self.audio(str(wav))
+        for name, samples in data["inputs"].items():
+            inputs[name][1] = samples
+        self.mode = "timeline"
+
     def _register_track(self, name: str, payload: dict[str, Any]) -> TrackHandle:
         # Respect GUI edits stored in `<scene.py>.tracks.json` when present so
         # Python meta-scripting conditionals react consistently with rendering.
+        if name in self._outputs:
+            raise ValueError(f"signal name already in use: {name}")
         merged = self._sidecar_tracks.get(name, payload)
         merged = dict(merged)
         merged["id"] = name
@@ -606,7 +729,7 @@ class Scene:
         entry: str | None = None,
     ) -> NodeRef:
         in_map = {k: (v.id if isinstance(v, NodeRef) else str(v)) for k, v in (inputs or {}).items()}
-        param_map = {k: _to_param_expr(v) for k, v in (params or {}).items()}
+        param_map = {k: _to_param_expr(self, v) for k, v in (params or {}).items()}
         self.nodes.append(
             {
                 "id": name,
@@ -675,7 +798,7 @@ class Scene:
             src = layer[0].id if isinstance(layer[0], NodeRef) else str(layer[0])
             blend_key = str(layer[1]).lower()
             blend = blend_map.get(blend_key, layer[1])
-            opacity = _to_param_expr(layer[2] if len(layer) > 2 else 1.0)
+            opacity = _to_param_expr(self, layer[2] if len(layer) > 2 else 1.0)
             layer_list.append({"source": src, "blend": blend, "opacity": opacity})
         base_id = base.id if isinstance(base, NodeRef) else str(base)
         self.nodes.append(
@@ -701,7 +824,7 @@ class Scene:
                 "id": name,
                 "kind": {
                     "Switch": {
-                        "selector": _to_param_expr(selector),
+                        "selector": _to_param_expr(self, selector),
                         "cases": case_ids,
                         "default": def_id,
                     }
@@ -729,12 +852,12 @@ class Scene:
                 "kind": {
                     "Text": {
                         "content": content,
-                        "size": _to_param_expr(size),
-                        "pos": _to_param_expr(pos),
-                        "color": _to_param_expr(color),
-                        "opacity": _to_param_expr(opacity),
+                        "size": _to_param_expr(self, size),
+                        "pos": _to_param_expr(self, pos),
+                        "color": _to_param_expr(self, color),
+                        "opacity": _to_param_expr(self, opacity),
                         "align": align,
-                        "reveal": _to_param_expr(reveal),
+                        "reveal": _to_param_expr(self, reveal),
                         "font": font,
                     }
                 },
@@ -762,11 +885,11 @@ class Scene:
                     "Typst": {
                         "source": source,
                         "ppi": float(ppi),
-                        "pos": _to_param_expr(pos),
-                        "scale": _to_param_expr(scale),
-                        "opacity": _to_param_expr(opacity),
+                        "pos": _to_param_expr(self, pos),
+                        "scale": _to_param_expr(self, scale),
+                        "opacity": _to_param_expr(self, opacity),
                         "align": align,
-                        "reveal": _to_param_expr(reveal),
+                        "reveal": _to_param_expr(self, reveal),
                     }
                 },
                 "span": None,
@@ -788,9 +911,9 @@ class Scene:
                 "kind": {
                     "Overlay": {
                         "path": path,
-                        "pos": _to_param_expr(pos),
-                        "scale": _to_param_expr(scale),
-                        "opacity": _to_param_expr(opacity),
+                        "pos": _to_param_expr(self, pos),
+                        "scale": _to_param_expr(self, scale),
+                        "opacity": _to_param_expr(self, opacity),
                     }
                 },
                 "span": None,
@@ -819,6 +942,8 @@ class Scene:
         out_id = output.id if isinstance(output, NodeRef) else str(output)
         return {
             "schema_version": 1,
+            **({"signals": {"hz": self.signal_hz, "ops": self._ops,
+                            "source_lines": self._source_lines, "outputs": self._outputs}} if self._outputs else {}),
             "scene": {
                 "width": self.width,
                 "height": self.height,
@@ -832,6 +957,39 @@ class Scene:
             "output": out_id,
         }
 
+    def signal_dot(self):
+        """Graphviz diagram with operand order and Python source locations."""
+        lines = ['digraph signals {', 'rankdir=LR; bgcolor="#111822";',
+                 'node [shape=box style="rounded,filled" color="#364559" '
+                 'fillcolor="#202e40" fontcolor="white" fontname="Helvetica"];',
+                 'edge [color="#7797b9" fontcolor="#abc4df" fontsize=10];']
+        binary = {"Add", "Sub", "Mul", "Div", "Min", "Max", "Pow", "Mod", "Hold"}
+        for i, op in enumerate(self._ops):
+            if op == "Time":
+                name, args = op, []
+            else:
+                name, args = next(iter(op.items()))
+                args = args if isinstance(args, list) else [args]
+            count = 2 if name in binary else 0 if name in {"Time", "Track", "Input", "Const", "Noise"} else 1
+            params = args[count:1] if name == "Input" else args[count:]
+            label = " ".join([name, *map(str, params)])
+            outputs = [key for key, index in self._outputs.items() if index == i]
+            if outputs and name != "Input":
+                label = ", ".join(outputs) + "\n" + label
+            label += "\n" + self._locations[i]
+            fill = "#11665e" if outputs else "#202e40"
+            lines.append(f'n{i} [label={json.dumps(label)} fillcolor="{fill}"];')
+            for j, index in enumerate(args[:count]):
+                lines.append(f'n{index} -> n{i} [label="{j + 1}"];')
+        for i, node in enumerate(self.nodes):
+            shader = node["kind"].get("Shader", {})
+            for param, value in shader.get("params", {}).items():
+                source = self._outputs.get(value.get("Track"))
+                if source is not None:
+                    label = json.dumps(node["id"] + "." + param)
+                    lines.append(f'n{source} -> {label};')
+        return "\n".join(lines + ["}"])
+
     def emit_cli(self, output: NodeRef | str) -> None:
         parser = argparse.ArgumentParser(description="Sheaf Python Scene Emitter")
         parser.add_argument(
@@ -839,8 +997,12 @@ class Scene:
             default="-",
             help="Write compiled Sheaf IR JSON to path or '-' for stdout",
         )
+        parser.add_argument("--signal-dot", help="Write a Graphviz signal diagram")
         args = parser.parse_args()
-        payload = json.dumps(self.to_ir(output), indent=2)
+        if args.signal_dot:
+            Path(args.signal_dot).write_text(self.signal_dot(), encoding="utf-8")
+            return
+        payload = json.dumps(self.to_ir(output), indent=2, allow_nan=False)
         if args.emit_ir == "-":
             sys.stdout.write(payload)
         else:

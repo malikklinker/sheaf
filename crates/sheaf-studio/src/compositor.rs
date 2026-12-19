@@ -157,6 +157,7 @@ impl BlitGpu {
 /// Custom Rune compositor sharing the GPU device with `sheaf_engine::RenderEngine`.
 #[derive(Default)]
 pub struct SheafCompositor {
+    replay_timeline: bool,
     device_key: Option<DeviceKey>,
     engine: Option<RenderEngine>,
     blit: Option<BlitGpu>,
@@ -169,7 +170,10 @@ pub struct SheafCompositor {
 
 impl SheafCompositor {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            replay_timeline: std::env::var("SHEAF_REPLAY").as_deref() == Ok("1"),
+            ..Self::default()
+        }
     }
 }
 
@@ -212,6 +216,12 @@ impl Compositor<StudioState> for SheafCompositor {
                 engine.clear_live_audio();
             }
 
+            if state.graph.scene.mode == sheaf_graph::ExecutionMode::Stateful {
+                for (id, value) in &state.live.values {
+                    engine.set_live_track(id.clone(), Some(*value));
+                }
+            }
+
             // Playback, live input and scale changes reuse the immutable snapshot.
             let render = (|| -> anyhow::Result<_> {
                 if self
@@ -228,7 +238,13 @@ impl Compositor<StudioState> for SheafCompositor {
                     engine.reset_feedback();
                 }
                 let (_, plan) = self.prepared.as_ref().expect("preview prepared");
-                engine.render_prepared(plan, sample, state.preview_scale)
+                if self.replay_timeline
+                    && state.graph.scene.mode == sheaf_graph::ExecutionMode::Timeline
+                {
+                    engine.render_replayed(plan, sample.frame, state.preview_scale)
+                } else {
+                    engine.render_prepared(plan, sample, state.preview_scale)
+                }
             })();
             match render {
                 Ok(res) => {

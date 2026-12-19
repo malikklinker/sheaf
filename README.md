@@ -6,6 +6,8 @@ A pass-based WGSL render-graph compositor and mathematical visualization engine 
   <img src="docs/previews/harmonic_explainer.png" alt="Harmonic Geometry Explainer — Audio-reactive FFT waves, Helmholtz eigenmodes, and RK4 Duffing Hamiltonian phase space with Typst equations" width="900">
 </p>
 
+See [Reactive animation](docs/reactive.md) for Python signal graphs, live controls, Studio capture and deterministic scalar replay.
+
 ## Why Sheaf?
 
 Instead of compiling micro-nodes into generated shaders, every node in a Sheaf graph is a coarse GPU pass—hand-written WGSL, cached `typst` math typeset layers, kinetic Unicode text (`fontdue`), PNG overlays, cross-frame `Feedback` buffers, timeline/stateful `Switch` branches, or linear-HDR composites—wired together by lifetime-aliased `Rgba16Float` textures.

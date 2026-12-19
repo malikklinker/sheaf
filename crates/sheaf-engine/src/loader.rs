@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sheaf_graph::signal::{Op, Signals};
 use sheaf_graph::{ExecutionMode, Graph, NodeId, NodeKind, TrackStore, dsl};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -23,6 +24,7 @@ pub fn load_graph(scene_path: &Path) -> Result<Graph> {
 
 /// Source values before Studio overrides. Keep these across saves to detect reversions.
 pub struct SourceValues {
+    signals: Option<Signals>,
     nodes: BTreeMap<NodeId, NodeKind>,
     mode: ExecutionMode,
 }
@@ -31,6 +33,8 @@ pub struct SourceValues {
 struct Sidecar {
     #[serde(flatten)]
     tracks: TrackStore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal_override: Option<SignalEdit>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     node_overrides: BTreeMap<NodeId, NodeEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +45,86 @@ struct Sidecar {
 struct NodeEdit {
     original: NodeKind,
     edited: NodeKind,
+}
+
+/// Keep the instruction layout as an optimistic concurrency check. Source line
+/// movement and input recordings do not change the meaning of instruction IDs.
+fn signal_layout(graph: &Graph) -> Option<Signals> {
+    let p = graph.signals.as_ref()?;
+    let ops = p
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Input(id, _) => Op::Input(id.clone(), Vec::new()),
+            other => other.clone(),
+        })
+        .collect();
+    Some(Signals {
+        ops,
+        hz: p.hz,
+        outputs: p.outputs.clone(),
+        source_lines: vec![],
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignalEdit {
+    original: Signals,
+    changes: BTreeMap<usize, Op>,
+}
+
+impl SignalEdit {
+    fn between(source: &SourceValues, graph: &Graph) -> Result<Option<Self>> {
+        let edited = signal_layout(graph);
+        if edited == source.signals {
+            return Ok(None);
+        }
+        let original = source.signals.as_ref().context("missing source program")?;
+        let edited = edited.context("missing edited program")?;
+        anyhow::ensure!(
+            edited.hz == original.hz
+                && edited.outputs == original.outputs
+                && edited.ops.len() == original.ops.len(),
+            "changed signal layout"
+        );
+        let changes = edited
+            .ops
+            .into_iter()
+            .enumerate()
+            .filter(|(i, op)| original.ops[*i] != *op)
+            .collect();
+        Ok(Some(Self {
+            original: original.clone(),
+            changes,
+        }))
+    }
+
+    fn apply(self, graph: &mut Graph) -> Result<()> {
+        let current = signal_layout(graph).context("missing signal program")?;
+        let mut expected = self.original;
+        for (&index, op) in &self.changes {
+            let slot = expected
+                .ops
+                .get_mut(index)
+                .context("invalid signal override index")?;
+            anyhow::ensure!(
+                !matches!(slot, Op::Input(..)) && !matches!(op, Op::Input(..)),
+                "cannot replace a recorded input"
+            );
+            if current.ops.get(index) == Some(op) {
+                *slot = op.clone();
+            }
+        }
+        anyhow::ensure!(
+            current == expected,
+            "signal program changed in source. Reconcile signal_override before loading"
+        );
+        let p = graph.signals.as_mut().unwrap();
+        for (index, op) in self.changes {
+            p.ops[index] = op;
+        }
+        Ok(())
+    }
 }
 
 pub fn load_document(scene_path: &Path) -> Result<(Graph, SourceValues)> {
@@ -65,6 +149,7 @@ pub fn load_document(scene_path: &Path) -> Result<(Graph, SourceValues)> {
     };
 
     let source = SourceValues {
+        signals: signal_layout(&graph),
         nodes: graph
             .nodes
             .iter()
@@ -79,6 +164,11 @@ pub fn load_document(scene_path: &Path) -> Result<(Graph, SourceValues)> {
         let store: Sidecar = serde_json::from_str(&raw)
             .with_context(|| format!("parse tracks sidecar {}", tracks_path.display()))?;
         graph.apply_track_store(&store.tracks);
+        if let Some(edit) = store.signal_override {
+            edit.apply(&mut graph).with_context(|| {
+                format!("signal override conflict in {}", tracks_path.display())
+            })?;
+        }
         if let Some(mode) = store.mode_override {
             graph.scene.mode = mode;
         }
@@ -99,6 +189,7 @@ pub fn load_document(scene_path: &Path) -> Result<(Graph, SourceValues)> {
         }
     }
 
+    graph.bake_signals().map_err(anyhow::Error::msg)?;
     Ok((graph, source))
 }
 
@@ -106,6 +197,7 @@ pub fn load_document(scene_path: &Path) -> Result<(Graph, SourceValues)> {
 pub fn save_edits(scene_path: &Path, graph: &Graph, source: &SourceValues) -> Result<()> {
     let mut store = Sidecar {
         tracks: graph.track_store(),
+        signal_override: None,
         node_overrides: BTreeMap::new(),
         mode_override: None,
     };
@@ -113,6 +205,7 @@ pub fn save_edits(scene_path: &Path, graph: &Graph, source: &SourceValues) -> Re
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("json"))
     {
+        store.signal_override = SignalEdit::between(source, graph)?;
         store.mode_override = (source.mode != graph.scene.mode).then_some(graph.scene.mode);
         for node in &graph.nodes {
             let original = source.nodes.get(&node.id).context("missing source node")?;
@@ -137,6 +230,7 @@ pub fn save_track_store(scene_path: &Path, graph: &Graph) -> Result<()> {
     } else {
         Sidecar {
             tracks: TrackStore::default(),
+            signal_override: None,
             node_overrides: BTreeMap::new(),
             mode_override: None,
         }
@@ -264,6 +358,7 @@ mod tests {
 
     fn fixture(source: &str) -> Graph {
         Graph {
+            signals: None,
             scene: SceneConfig::default(),
             tracks: Default::default(),
             audio: vec![],

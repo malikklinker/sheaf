@@ -300,39 +300,40 @@ impl FCurve {
         if time <= first.time || self.keys.len() == 1 {
             return first.value;
         }
-        for i in 0..(self.keys.len() - 1) {
-            let a = &self.keys[i];
-            let b = &self.keys[i + 1];
-            if time <= b.time {
-                if b.time <= a.time {
-                    return b.value;
-                }
-                if (time - b.time).abs() <= 1e-12 {
-                    return b.value;
-                }
-                match a.interp {
-                    Interp::Hold => return a.value,
-                    Interp::Linear => {
-                        let u = ((time - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
-                        return a.value + (b.value - a.value) * u;
-                    }
-                    Interp::Bezier => {
-                        let (_, out_a) = self.effective_handles(i);
-                        let (in_b, _) = self.effective_handles(i + 1);
-                        let p0x = a.time;
-                        let p0y = f64::from(a.value);
-                        let p1x = (a.time + f64::from(out_a[0])).clamp(a.time, b.time);
-                        let p1y = f64::from(a.value + out_a[1]);
-                        let p2x = (b.time + f64::from(in_b[0])).clamp(a.time, b.time);
-                        let p2y = f64::from(b.value + in_b[1]);
-                        let p3x = b.time;
-                        let p3y = f64::from(b.value);
-                        return eval_cubic_bezier_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, time);
-                    }
-                }
+        let right = self.keys.partition_point(|key| key.time < time);
+        let Some(b) = self.keys.get(right) else {
+            return self.keys.last().unwrap().value;
+        };
+        let Some(i) = right.checked_sub(1) else {
+            return first.value;
+        };
+        let a = &self.keys[i];
+        if b.time <= a.time {
+            return b.value;
+        }
+        if (time - b.time).abs() <= 1e-12 {
+            return b.value;
+        }
+        match a.interp {
+            Interp::Hold => a.value,
+            Interp::Linear => {
+                let u = ((time - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
+                a.value + (b.value - a.value) * u
+            }
+            Interp::Bezier => {
+                let (_, out_a) = self.effective_handles(i);
+                let (in_b, _) = self.effective_handles(i + 1);
+                let p0x = a.time;
+                let p0y = f64::from(a.value);
+                let p1x = (a.time + f64::from(out_a[0])).clamp(a.time, b.time);
+                let p1y = f64::from(a.value + out_a[1]);
+                let p2x = (b.time + f64::from(in_b[0])).clamp(a.time, b.time);
+                let p2y = f64::from(b.value + in_b[1]);
+                let p3x = b.time;
+                let p3y = f64::from(b.value);
+                eval_cubic_bezier_2d(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, time)
             }
         }
-        self.keys.last().map_or(first.value, |last| last.value)
     }
 
     /// Inserts a key or updates an existing key within `snap_tol` seconds. Returns key index.

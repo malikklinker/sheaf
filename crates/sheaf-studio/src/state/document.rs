@@ -83,6 +83,9 @@ impl StudioState {
                 if graph.node(&self.selected_node).is_none() {
                     self.selected_node = graph.output.clone();
                 }
+                self.signal_focus = None;
+                self.signal_socket = None;
+                self.live.reset();
                 self.graph = graph;
                 self.compiled = compiled;
                 self.reflected = reflected;
@@ -282,6 +285,58 @@ out = composite(field, title: over)
         state.discard_and_reload();
         assert!(!state.dirty);
         assert_ne!(state.graph, edited);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn signal_edits_are_transactional_and_survive_replay() -> Result<()> {
+        use sheaf_graph::{TrackId, signal::Op};
+        let dir = std::env::temp_dir().join(format!(
+            "sheaf-signals-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("scene.json");
+        let mut doc = serde_json::json!({
+            "scene":{"width":64,"height":64,"fps":{"numerator":24,"denominator":1},"duration":1.0},
+            "signals":{"hz":120,"ops":[{"Input":["knob",[0.5]]},{"Const":2.0},{"Mul":[0,1]}],"outputs":{"knob":0,"gain":2}},
+            "nodes":[{"id":"field","kind":{"Shader":{"path":"field.wgsl","entry":null,"params":{},"inputs":{}}}}],
+            "output":"field"
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        std::fs::write(
+            dir.join("field.wgsl"),
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        )?;
+        let mut s = StudioState::load(path.clone(), None, None, None, Some("signals"), None)?;
+        let gain = TrackId::from("gain");
+        assert_eq!(s.graph.tracks[&gain].eval(0.0), 1.0);
+        s.edit_signal(2, Op::Mul(0, 2));
+        assert!(!s.dirty);
+        assert!(!s.undo());
+        s.edit_signal(1, Op::Const(4.0));
+        assert_eq!(s.graph.tracks[&gain].eval(0.0), 2.0);
+        assert!(s.undo());
+        assert_eq!(s.graph.tracks[&gain].eval(0.0), 1.0);
+        assert!(s.redo());
+        s.save_scene();
+        assert!(!s.dirty, "{:?}", s.document_error);
+        doc["signals"]["ops"][0]["Input"][1] = serde_json::json!([0.75, 0.0]);
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let replay = sheaf_engine::load_graph(&path)?;
+        assert_eq!(replay.tracks[&gain].eval(0.0), 3.0);
+        assert_eq!(replay.tracks[&gain].eval(1.0), 0.0);
+        doc["signals"]["ops"][1]["Const"] = 3.0.into();
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert!(
+            sheaf_engine::load_graph(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("signal override conflict")
+        );
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

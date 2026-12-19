@@ -261,6 +261,8 @@ impl Default for SceneConfig {
 /// Complete declarative render-graph document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals: Option<crate::signal::Signals>,
     pub scene: SceneConfig,
     #[serde(default)]
     pub tracks: BTreeMap<TrackId, Track>,
@@ -281,7 +283,17 @@ impl Graph {
     /// Extracts all current [`Track`]s into a [`TrackStore`] for sidecar serialization.
     pub fn track_store(&self) -> TrackStore {
         TrackStore {
-            tracks: self.tracks.clone(),
+            tracks: self
+                .tracks
+                .iter()
+                .filter(|(id, _)| {
+                    !self
+                        .signals
+                        .as_ref()
+                        .is_some_and(|p| p.outputs.contains_key(*id))
+                })
+                .map(|(id, t)| (id.clone(), t.clone()))
+                .collect(),
         }
     }
 
