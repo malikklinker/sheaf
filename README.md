@@ -117,6 +117,10 @@ Studio scrubbing resets feedback on nonsequential jumps. Replay uses the scene t
 - If the source or sidecar changes externally while the document is dirty, Studio blocks saving over it. **Shift+S** writes a standalone `<scene>.local.json` beside the scene, preserving relative asset paths. Move an existing copy first. **Shift+R** discards local edits and reloads from disk.
 - If the source changes an overridden node, the loader reports a conflict. Back up the sidecar and reconcile the affected `node_overrides` entry. Removing just that entry accepts the source version of that node.
 
+## First homology
+
+[Open the 25-second example](examples/homology/README.md) to follow two cycles around an annulus. A sweep across the triangles shows why the two loops represent one class. A disk then fills the hole. The scene uses instanced WGSL triangles, the glow preset, five Typst plates and an instrumental score.
+
 ## Trefoil knot
 
 [Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio defaults to **OLED**, with black panels and lavender highlights. Use `--theme desktop` to follow the desktop palette or `--theme ink` for the earlier amber theme. Press **F** to focus on the canvas.
