@@ -4,6 +4,10 @@
 //! complete studio screenshot (UI chrome + zero-copy `sheaf-engine` viewport)
 //! headlessly when `--snap <path.png>` is supplied.
 
+const FONTS: &[&[u8]] = &[include_bytes!("../../../assets/dm-sans/DMSans.ttf")];
+// Both Rune font slots use proportional text, including numeric readouts.
+const FAMILIES: (&str, &str) = ("DM Sans", "DM Sans");
+
 mod audio_rt;
 mod compositor;
 mod state;
@@ -45,8 +49,8 @@ struct Args {
     /// Window or snapshot height in logical points.
     #[arg(long, default_value_t = 800)]
     height: u32,
-    /// Obsidian palette preset (`desktop`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
-    #[arg(long, default_value = "desktop")]
+    /// Studio palette preset (`oled`, `desktop`, `ink`, `mono`, `void-amethyst`, `sakura`, `glacier`, `violet`, `crimson`, `emerald`).
+    #[arg(long, default_value = "oled")]
     theme: String,
     /// Bottom studio drawer (`collapsed`, `graph`, `dopesheet`, `curve`).
     #[arg(long)]
@@ -68,6 +72,10 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
     match &ev.key {
         Key::Text(t) if t == " " => {
             s.playing = !s.playing;
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("f") && !ev.mods.ctrl => {
+            s.focus_mode = !s.focus_mode;
             true
         }
         Key::Left => {
@@ -102,11 +110,19 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
-            s.reload_from_disk();
+            if ev.mods.shift {
+                s.discard_and_reload();
+            } else {
+                s.reload_from_disk();
+            }
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("s") => {
-            s.save_scene();
+            if ev.mods.shift {
+                s.save_copy();
+            } else {
+                s.save_scene();
+            }
             true
         }
         _ => false,
@@ -130,6 +146,10 @@ fn render_headless_snap(
             scale: 1.0,
         },
     );
+    for &font in FONTS {
+        rt.add_static_font(font);
+    }
+    rt.set_font_families(FAMILIES.0, FAMILIES.1);
     let mut ui_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     ui_renderer.attach_text(&mut rt.text.atlas);
     let offscreen = Offscreen::new(&gpu.device, width, height);
@@ -194,6 +214,8 @@ fn main() -> Result<()> {
         (args.width as f32, args.height as f32),
         ui::view,
     );
+    spec.fonts = FONTS;
+    spec.families = FAMILIES;
     spec.poll = Some(on_poll);
     spec.on_key = Some(on_key);
     App::new(spec)

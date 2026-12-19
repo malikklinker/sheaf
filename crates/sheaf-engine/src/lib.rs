@@ -5,6 +5,7 @@
 //! `sheaf-cli` can pass a headless device and `sheaf-studio` can share Rune's
 //! GPU device for zero-copy viewports.
 
+pub mod assets;
 pub mod audio;
 pub mod capture;
 pub mod executor;
@@ -22,7 +23,9 @@ pub use audio::{
     waveform_peaks, write_wav_f32_stereo,
 };
 pub use capture::{CaptureSlot, read_rgba8, write_png};
-pub use executor::{FrameResult, PassReport, RenderEngine, StatefulContext, validate_shader_wires};
+pub use executor::{
+    FrameResult, PassReport, PreparedGraph, RenderEngine, StatefulContext, validate_shader_wires,
+};
 pub use export::{ExportOptions, ExportReport, VideoEncoderKind, export_mp4};
 pub use gpu::{AdapterReport, Backend, GpuOptions, create_headless, enumerate_adapters};
 pub use loader::{load_graph, save_track_store, track_store_path};

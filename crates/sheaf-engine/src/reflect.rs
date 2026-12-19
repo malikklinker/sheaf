@@ -60,9 +60,56 @@ pub struct ReflectedUniformBlock {
     pub fields: Vec<ReflectedField>,
 }
 
+/// A pair of vertices per sample in each independent additive triangle strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Ribbons {
+    pub segments: u32,
+    pub instances: u32,
+}
+
+fn ribbons(source: &str, vertex: bool) -> Result<Option<Ribbons>, ReflectError> {
+    let mut result = None;
+    for line in source.lines() {
+        let Some(args) = line.trim().strip_prefix("// @ribbons") else {
+            continue;
+        };
+        let invalid = || {
+            ReflectError::Unsupported(
+                concat!(
+                    "expected one // @ribbons(segments, instances) with a vertex entry, ",
+                    "positive counts and at most 4194304 vertices"
+                )
+                .into(),
+            )
+        };
+        let (a, b) = args
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.split_once(','))
+            .ok_or_else(invalid)?;
+        let segments = a.trim().parse::<u32>().map_err(|_| invalid())?;
+        let instances = b.trim().parse::<u32>().map_err(|_| invalid())?;
+        if !vertex
+            || result.is_some()
+            || segments == 0
+            || instances == 0
+            || u64::from(segments) + 1 > 2_097_152 / u64::from(instances)
+        {
+            return Err(invalid());
+        }
+        result = Some(Ribbons {
+            segments,
+            instances,
+        });
+    }
+    Ok(result)
+}
+
 /// Complete reflection output for one WGSL shader pass.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReflectedShader {
+    pub ribbons: Option<Ribbons>,
     pub has_vertex_entry: bool,
     pub vertex_entry: String,
     pub fragment_entry: String,
@@ -200,6 +247,7 @@ pub fn reflect_wgsl(
     let vertex_entry = vertex_entry.unwrap_or_else(|| "vs_fullscreen".to_string());
 
     Ok(ReflectedShader {
+        ribbons: ribbons(source, has_vertex_entry)?,
         has_vertex_entry,
         vertex_entry,
         fragment_entry,
@@ -559,4 +607,20 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             ReflectError::Parse(_) | ReflectError::Validation(_)
         ));
     }
+}
+
+#[test]
+fn ribbon_draw_limits() {
+    assert!(ribbons("// @ribbons(512, 96)", true).unwrap().is_some());
+    assert!(ribbons("// @ribbons(512, 96)", false).is_err());
+    for args in [
+        "0,1",
+        "1,0",
+        "4294967295,1",
+        "2,3,4",
+        "1,2)\n// @ribbons(1,2",
+    ] {
+        assert!(ribbons(&format!("// @ribbons({args})"), true).is_err());
+    }
+    assert_eq!(ribbons("// ordinary shader", false).unwrap(), None);
 }

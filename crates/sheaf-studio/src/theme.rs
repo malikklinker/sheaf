@@ -47,6 +47,8 @@ struct DesktopThemeColors {
 }
 
 const PRESET_ORDER: &[&str] = &[
+    "oled",
+    "ink",
     "void-amethyst",
     "mono",
     "glacier",
@@ -61,7 +63,7 @@ impl StudioTheme {
     pub fn load(choice: Option<&str>) -> Self {
         match choice.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("desktop") | Some("auto") => {
-                Self::from_desktop_json().unwrap_or_else(|| Self::preset("mono"))
+                Self::from_desktop_json().unwrap_or_else(|| Self::preset("oled"))
             }
             Some(slug) => Self::preset(slug),
         }
@@ -69,6 +71,32 @@ impl StudioTheme {
 
     pub fn preset(slug: &str) -> Self {
         match slug {
+            "oled" => Self {
+                slug: "oled".into(),
+                name: "OLED".into(),
+                bg: hex("#000000"),
+                surface: hex("#000000"),
+                elevated: hex("#101113"),
+                overlay: hex("#1b1e21"),
+                text: hex("#f1f4f6"),
+                subtext: hex("#b8bfc5"),
+                muted: hex("#929aa2"),
+                accent: hex("#c4adf5"),
+                danger: hex("#ff8093"),
+            },
+            "ink" => Self {
+                slug: "ink".into(),
+                name: "Ink".into(),
+                bg: hex("#090b0e"),
+                surface: hex("#13171b"),
+                elevated: hex("#1b2126"),
+                overlay: hex("#252c30"),
+                text: hex("#f3eee6"),
+                subtext: hex("#bdc4c7"),
+                muted: hex("#929da4"),
+                accent: hex("#fbb66f"),
+                danger: hex("#ff8d79"),
+            },
             "void-amethyst" | "void_amethyst" | "amethyst" => Self {
                 slug: "void-amethyst".into(),
                 name: "Void Amethyst".into(),

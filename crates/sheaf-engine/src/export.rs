@@ -38,6 +38,8 @@ impl VideoEncoderKind {
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub start: u64,
+    /// Simulate earlier feedback frames before encoding the requested range.
+    pub replay: bool,
     /// Exclusive end frame. If `None`, exports through the scene duration.
     pub end: Option<u64>,
     pub encoder: VideoEncoderKind,
@@ -52,6 +54,7 @@ impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             start: 0,
+            replay: false,
             end: None,
             encoder: VideoEncoderKind::Nvenc,
             overwrite: false,
@@ -112,6 +115,12 @@ pub fn export_mp4(
         end
     );
     let frame_count = end - options.start;
+    let prepared = engine.prepare(graph, base_dir, inspect_node)?;
+    if options.replay {
+        engine.replay_before(&prepared, options.start, 1.0)?;
+    } else {
+        engine.reset_feedback();
+    }
 
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
@@ -156,7 +165,7 @@ pub fn export_mp4(
     for frame in options.start..end {
         let sample = graph.scene.fps.sample(frame);
         match engine
-            .render_frame(graph, base_dir, sample, inspect_node)
+            .render_prepared(&prepared, sample, 1.0)
             .and_then(|res| {
                 capture.read_rgba8(&engine.device, &engine.queue, &res.texture, res.size)
             }) {

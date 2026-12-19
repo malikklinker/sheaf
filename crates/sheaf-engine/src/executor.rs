@@ -1,12 +1,16 @@
 //! Multi-pass render-graph executor running on an injected `wgpu::Device` and `wgpu::Queue`.
 
+mod prepare;
+mod schedule;
+pub use prepare::PreparedGraph;
+pub use schedule::switch_index;
+
 use crate::audio::{
     DecodedAudio, FFT_TEX_HEIGHT, FFT_TEX_WIDTH, f32_to_f16, fft_spectrum_and_wave_256x2,
     mix_audio_clips,
 };
-use crate::pipeline::{
-    COMPOSITE_WGSL, HDR_FORMAT, OUTPUT_FORMAT, OVERLAY_WGSL, PipelineCache, TONEMAP_WGSL,
-};
+use crate::pipeline::CompiledShaderPass;
+use crate::pipeline::{HDR_FORMAT, OUTPUT_FORMAT, PipelineCache};
 use crate::pool::{PoolHandle, PoolStats, TexturePool, TextureSpec};
 use crate::reflect::pack_uniforms;
 use crate::text::{
@@ -16,9 +20,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use sheaf_graph::{
     AudioClip, ExecutionMode, Graph, NodeId, NodeKind, ParamExpr, ParamValue, Sample, TextAlign,
-    Track, TrackId, validate,
+    Track, TrackId,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Per-pass execution summary returned alongside a rendered frame.
@@ -144,7 +148,14 @@ impl RenderEngine {
 
     pub fn clear_live_audio(&mut self) {
         self.stateful.live_tracks.clear();
-        self.live_fft_uploaded = false;
+        if self.live_fft_uploaded {
+            self.clear_fft_texture();
+        }
+    }
+
+    fn clear_fft_texture(&mut self) {
+        let silence = [[0.0, 0.0, 0.0, 1.0]; (FFT_TEX_WIDTH * FFT_TEX_HEIGHT) as usize];
+        self.upload_audio_fft(&silence, false);
     }
 
     pub fn upload_audio_fft(&mut self, rows_256x2: &[[f32; 4]], is_live: bool) {
@@ -156,6 +167,16 @@ impl RenderEngine {
 
     pub fn stateful_context(&self) -> &StatefulContext {
         &self.stateful
+    }
+
+    /// Discard file-backed resources after a watcher reports new asset contents.
+    pub fn invalidate_assets(&mut self) {
+        self.static_textures.clear();
+        self.dynamic_text_textures.clear();
+        self.cached_audio_mix = None;
+        self.clear_fft_texture();
+        crate::text::clear_font_cache();
+        self.reset_feedback();
     }
 
     /// Clears all cross-frame feedback history buffers so the next frame starts fresh.
@@ -188,7 +209,25 @@ impl RenderEngine {
         inspect_node: Option<&NodeId>,
         scale: f32,
     ) -> Result<FrameResult> {
-        let compiled = validate::compile(graph, inspect_node)?;
+        let prepared = self.prepare(graph, base_dir, inspect_node)?;
+        self.render_prepared(&prepared, sample, scale)
+    }
+
+    /// Render one sample without reading WGSL or rescheduling the graph.
+    pub fn render_prepared(
+        &mut self,
+        prepared: &PreparedGraph<'_>,
+        sample: Sample,
+        scale: f32,
+    ) -> Result<FrameResult> {
+        ensure!(
+            self.device == prepared.device,
+            "prepared graph belongs to another GPU device"
+        );
+        let graph = prepared.graph.as_ref();
+        let base_dir = prepared.base_dir.as_ref();
+        let compiled = &prepared.compiled;
+        let feedback_latched_indices = &prepared.feedback_latched_indices;
         let scene_size = [compiled.scene.width, compiled.scene.height];
         let size = [
             scaled_even(scene_size[0], scale),
@@ -225,66 +264,6 @@ impl RenderEngine {
             &empty_live_tracks()
         };
 
-        // Pre-compile/reflect shader passes & validate wire names against Naga bindings.
-        let mut shader_sources = HashMap::new();
-        for pass in &compiled.passes {
-            let node = &graph.nodes[pass.node_index];
-            if let NodeKind::Shader {
-                path,
-                entry,
-                inputs,
-                ..
-            } = &node.kind
-            {
-                let full_path = base_dir.join(path);
-                let source = std::fs::read_to_string(&full_path).with_context(|| {
-                    format!(
-                        "read WGSL shader `{}` for node `{}`",
-                        full_path.display(),
-                        node.id
-                    )
-                })?;
-                let compiled_pass = self.cache.get_or_compile(
-                    &self.device,
-                    node.id.as_str(),
-                    &source,
-                    entry.as_deref(),
-                    HDR_FORMAT,
-                )?;
-                validate_shader_wires(node.id.as_str(), inputs, &compiled_pass.reflected)?;
-                shader_sources.insert(pass.pass_index, (source, entry.clone()));
-            }
-        }
-
-        // Ensure built-in composite, overlay, and tonemap pipelines are compiled before encoding.
-        self.cache.get_or_compile(
-            &self.device,
-            "__sheaf_composite",
-            COMPOSITE_WGSL,
-            Some("fs_main"),
-            HDR_FORMAT,
-        )?;
-        self.cache.get_or_compile(
-            &self.device,
-            "__sheaf_overlay",
-            OVERLAY_WGSL,
-            Some("fs_main"),
-            HDR_FORMAT,
-        )?;
-        self.cache.get_or_compile(
-            &self.device,
-            "__sheaf_tonemap",
-            TONEMAP_WGSL,
-            Some("fs_main"),
-            OUTPUT_FORMAT,
-        )?;
-
-        let feedback_latched_indices: HashSet<usize> = compiled
-            .feedback_sources
-            .iter()
-            .map(|&(_, idx)| idx)
-            .collect();
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -293,12 +272,16 @@ impl RenderEngine {
 
         let mut live_handles: HashMap<usize, PoolHandle> = HashMap::new();
         let mut reports = Vec::with_capacity(compiled.passes.len());
+        let actions = schedule::select(graph, compiled, time_seconds, &self.stateful);
 
         for pass in &compiled.passes {
             let node = &graph.nodes[pass.node_index];
             match &node.kind {
+                // Still retire textures at static last-use points below. A skipped
+                // branch may be the last scheduled consumer of a shared input.
+                _ if actions[pass.pass_index] == schedule::Action::Skip => {}
                 NodeKind::Shader { inputs, params, .. } => {
-                    let (source, entry) = &shader_sources[&pass.pass_index];
+                    let compiled_pass = &prepared.shaders[&pass.pass_index];
                     let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
 
                     let evaluated: BTreeMap<String, ParamValue> = params
@@ -311,16 +294,7 @@ impl RenderEngine {
                         })
                         .collect();
 
-                    // Pack uniform bytes first so we don't hold immutable borrow of `self.cache`
-                    // across `uniform_buffer` mutation.
                     let uniform_bytes = {
-                        let compiled_pass = self.cache.get_or_compile(
-                            &self.device,
-                            node.id.as_str(),
-                            source,
-                            entry.as_deref(),
-                            HDR_FORMAT,
-                        )?;
                         compiled_pass
                             .reflected
                             .uniform_block
@@ -339,14 +313,6 @@ impl RenderEngine {
                         );
                         self.queue.write_buffer(buf, 0, bytes);
                     }
-
-                    let compiled_pass = self.cache.get_or_compile(
-                        &self.device,
-                        node.id.as_str(),
-                        source,
-                        entry.as_deref(),
-                        HDR_FORMAT,
-                    )?;
 
                     let mut bg_entries = Vec::new();
                     for tex in &compiled_pass.reflected.textures {
@@ -395,11 +361,11 @@ impl RenderEngine {
                         entries: &bg_entries,
                     });
 
-                    draw_fullscreen(
+                    draw_pass(
                         &mut encoder,
                         &format!("pass {} ({})", pass.pass_index, node.id),
                         self.pool.view(target_handle),
-                        &compiled_pass.pipeline,
+                        compiled_pass,
                         &bind_group,
                     );
 
@@ -476,13 +442,7 @@ impl RenderEngine {
                             );
                             self.queue.write_buffer(buf, 0, &uniform_data);
 
-                            let comp_pass = self.cache.get_or_compile(
-                                &self.device,
-                                "__sheaf_composite",
-                                COMPOSITE_WGSL,
-                                Some("fs_main"),
-                                HDR_FORMAT,
-                            )?;
+                            let comp_pass = &prepared.composite;
                             let bind_group =
                                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                     label: Some(&format!("{} layer {layer_idx} bg", node.id)),
@@ -511,11 +471,11 @@ impl RenderEngine {
                                     ],
                                 });
 
-                            draw_fullscreen(
+                            draw_pass(
                                 &mut encoder,
                                 &format!("composite {} layer {layer_idx}", node.id),
                                 self.pool.view(next_handle),
-                                &comp_pass.pipeline,
+                                comp_pass,
                                 &bind_group,
                             );
 
@@ -653,7 +613,7 @@ impl RenderEngine {
                             &self.device,
                             &self.queue,
                             &self.sampler,
-                            &mut self.cache,
+                            &prepared.overlay,
                             &mut self.uniform_buffers,
                             &mut encoder,
                             &node.id,
@@ -664,7 +624,7 @@ impl RenderEngine {
                             tint,
                             1.0,
                             0.0,
-                        )?;
+                        );
                     }
 
                     reports.push(PassReport {
@@ -742,7 +702,7 @@ impl RenderEngine {
                             &self.device,
                             &self.queue,
                             &self.sampler,
-                            &mut self.cache,
+                            &prepared.overlay,
                             &mut self.uniform_buffers,
                             &mut encoder,
                             &node.id,
@@ -753,7 +713,7 @@ impl RenderEngine {
                             [1.0, 1.0, 1.0, opacity_val],
                             reveal_val,
                             0.045,
-                        )?;
+                        );
                     }
 
                     reports.push(PassReport {
@@ -805,7 +765,7 @@ impl RenderEngine {
                         &self.device,
                         &self.queue,
                         &self.sampler,
-                        &mut self.cache,
+                        &prepared.overlay,
                         &mut self.uniform_buffers,
                         &mut encoder,
                         &node.id,
@@ -816,7 +776,7 @@ impl RenderEngine {
                         [1.0, 1.0, 1.0, opacity_val],
                         1.0,
                         0.0,
-                    )?;
+                    );
 
                     reports.push(PassReport {
                         pass_index: pass.pass_index,
@@ -877,31 +837,10 @@ impl RenderEngine {
                     });
                     live_handles.insert(pass.pass_index, target_handle);
                 }
-                NodeKind::Switch {
-                    selector,
-                    cases,
-                    default,
-                } => {
-                    let branch_idx = if graph.scene.mode == ExecutionMode::Stateful
-                        && let Some(&over) = self.stateful.switch_overrides.get(&node.id)
-                    {
-                        Some(over)
-                    } else {
-                        match eval_with_live(selector, time_seconds, &graph.tracks, live_tracks) {
-                            ParamValue::Uint(v) => Some(v as usize),
-                            ParamValue::Int(v) if v >= 0 => Some(v as usize),
-                            ParamValue::Bool(b) => Some(usize::from(b)),
-                            ParamValue::Float(v) if v >= 0.0 => Some(v.round() as usize),
-                            _ => None,
-                        }
+                NodeKind::Switch { .. } => {
+                    let schedule::Action::Copy(chosen_pass_idx) = actions[pass.pass_index] else {
+                        unreachable!("active switch requires a selected input")
                     };
-                    let chosen_id = branch_idx.and_then(|i| cases.get(i)).unwrap_or(default);
-                    let chosen_pass_idx = compiled
-                        .passes
-                        .iter()
-                        .find(|p| &p.id == chosen_id)
-                        .map(|p| p.pass_index)
-                        .context("switch branch missing in schedule")?;
                     let src_handle = live_handles[&chosen_pass_idx];
 
                     let target_handle = self.pool.acquire(&self.device, hdr_spec, node.id.as_str());
@@ -929,7 +868,8 @@ impl RenderEngine {
             // Release any upstream intermediate textures whose last consumer was this pass,
             // except feedback-latched sources which stay live until the end-of-frame copy.
             for &dep_idx in &pass.depends_on {
-                if !feedback_latched_indices.contains(&dep_idx)
+                if dep_idx != compiled.target_pass
+                    && !feedback_latched_indices.contains(&dep_idx)
                     && compiled.passes[dep_idx].last_use_pass == pass.pass_index
                     && let Some(handle) = live_handles.remove(&dep_idx)
                 {
@@ -939,7 +879,6 @@ impl RenderEngine {
         }
 
         // Latch feedback sources for the next frame before releasing remaining handles.
-        let last_pass_idx = compiled.passes.len() - 1;
         for (fb_id, src_pass_idx) in &compiled.feedback_sources {
             let src_handle = live_handles[src_pass_idx];
             let entry = self
@@ -963,8 +902,8 @@ impl RenderEngine {
                 },
             );
         }
-        for &src_pass_idx in &feedback_latched_indices {
-            if src_pass_idx != last_pass_idx
+        for &src_pass_idx in feedback_latched_indices {
+            if src_pass_idx != compiled.target_pass
                 && let Some(handle) = live_handles.remove(&src_pass_idx)
             {
                 self.pool.release(handle);
@@ -973,7 +912,7 @@ impl RenderEngine {
 
         // Tonemap final HDR target to `Rgba8UnormSrgb`.
         let final_hdr = live_handles
-            .remove(&last_pass_idx)
+            .remove(&compiled.target_pass)
             .context("final pass handle missing")?;
 
         let output_texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -994,13 +933,7 @@ impl RenderEngine {
         });
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let tonemap = self.cache.get_or_compile(
-            &self.device,
-            "__sheaf_tonemap",
-            TONEMAP_WGSL,
-            Some("fs_main"),
-            OUTPUT_FORMAT,
-        )?;
+        let tonemap = &prepared.tonemap;
         let tonemap_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tonemap bind group"),
             layout: &tonemap.bind_group_layout,
@@ -1015,13 +948,7 @@ impl RenderEngine {
                 },
             ],
         });
-        draw_fullscreen(
-            &mut encoder,
-            "tonemap",
-            &output_view,
-            &tonemap.pipeline,
-            &tonemap_bg,
-        );
+        draw_pass(&mut encoder, "tonemap", &output_view, tonemap, &tonemap_bg);
 
         self.pool.release(final_hdr);
         self.queue.submit([encoder.finish()]);
@@ -1089,11 +1016,11 @@ fn ensure_uniform_buffer<'a>(
     &map[&key].1
 }
 
-fn draw_fullscreen(
+fn draw_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     target: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
+    shader: &CompiledShaderPass,
     bind_group: &wgpu::BindGroup,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1112,9 +1039,13 @@ fn draw_fullscreen(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    pass.set_pipeline(pipeline);
+    pass.set_pipeline(&shader.pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    if let Some(ribbons) = shader.reflected.ribbons {
+        pass.draw(0..2 * (ribbons.segments + 1), 0..ribbons.instances);
+    } else {
+        pass.draw(0..3, 0..1);
+    }
 }
 
 fn copy_to_pooled(
@@ -1221,7 +1152,7 @@ fn render_overlay_quad(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sampler: &wgpu::Sampler,
-    cache: &mut PipelineCache,
+    overlay_pass: &CompiledShaderPass,
     uniform_buffers: &mut HashMap<(NodeId, usize), (u64, wgpu::Buffer)>,
     encoder: &mut wgpu::CommandEncoder,
     node_id: &NodeId,
@@ -1232,7 +1163,7 @@ fn render_overlay_quad(
     color: [f32; 4],
     reveal: f32,
     feather: f32,
-) -> Result<()> {
+) {
     let reveal_params = [reveal.clamp(0.0, 1.0), feather, 0.0_f32, 0.0_f32];
     let mut udata = [0u8; 48];
     for (i, v) in rect.iter().enumerate() {
@@ -1254,13 +1185,6 @@ fn render_overlay_quad(
     );
     queue.write_buffer(buf, 0, &udata);
 
-    let overlay_pass = cache.get_or_compile(
-        device,
-        "__sheaf_overlay",
-        OVERLAY_WGSL,
-        Some("fs_main"),
-        HDR_FORMAT,
-    )?;
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(&format!("{node_id} overlay bg")),
         layout: &overlay_pass.bind_group_layout,
@@ -1279,14 +1203,13 @@ fn render_overlay_quad(
             },
         ],
     });
-    draw_fullscreen(
+    draw_pass(
         encoder,
         &format!("pass {pass_index} ({node_id})"),
         dst_view,
-        &overlay_pass.pipeline,
+        overlay_pass,
         &bind_group,
     );
-    Ok(())
 }
 
 impl RenderEngine {

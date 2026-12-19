@@ -3,19 +3,19 @@
 
 use crate::audio_rt::StudioAudio;
 use crate::theme::StudioTheme;
-use anyhow::{Context, Result};
+mod document;
+use anyhow::Result;
+use document::load_and_reflect;
 use serde::{Deserialize, Serialize};
-use sheaf_engine::{
-    PoolStats, ReflectedShader, load_graph, reflect_wgsl, save_track_store, track_store_path,
-    validate_shader_wires,
-};
+use sheaf_engine::assets::{FileStamps, collect_stamps, watched_files};
+use sheaf_engine::{PoolStats, ReflectedShader, loader::SourceValues, track_store_path};
 use sheaf_graph::{
     BlendMode, CompiledGraph, CurveKey, ExecutionMode, FCurve, Graph, HandleMode, Interp, NodeId,
-    NodeKind, ParamExpr, ParamValue, Sample, TextAlign, Track, TrackId, TrackKind, dsl, validate,
+    NodeKind, ParamExpr, ParamValue, Sample, TextAlign, Track, TrackId, TrackKind, validate,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 const MAX_UNDO: usize = 64;
 pub const GRAPH_CARD_W: f32 = 128.0;
@@ -120,9 +120,14 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     pub base_dir: PathBuf,
     pub graph: Graph,
+    source: SourceValues,
+    pub asset_revision: u64,
+    pub plan_revision: u64,
+    pub document_error: Option<String>,
     pub compiled: CompiledGraph,
     pub reflected: HashMap<NodeId, ReflectedShader>,
 
+    pub focus_mode: bool,
     pub playing: bool,
     pub looping: bool,
     pub frame: u64,
@@ -155,7 +160,9 @@ pub struct StudioState {
     redo_stack: Vec<GraphSnapshot>,
     in_drag_undo: bool,
     last_poll: Instant,
-    file_stamps: HashMap<PathBuf, (SystemTime, u64)>,
+    file_stamps: FileStamps,
+    // Last successfully loaded/saved document, independent of watcher observations.
+    document_stamps: FileStamps,
 }
 
 impl StudioState {
@@ -173,7 +180,7 @@ impl StudioState {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
-        let (graph, compiled, reflected) = load_and_reflect(&scene_path, &base_dir, None)?;
+        let (graph, source, compiled, reflected) = load_and_reflect(&scene_path, &base_dir, None)?;
         let total_frames = graph.scene.fps.frame_count(graph.scene.duration)?.max(1);
         let selected_node = graph.output.clone();
         let selected_track = graph.tracks.keys().next().cloned();
@@ -186,12 +193,18 @@ impl StudioState {
             audio.refresh_input_devices();
         }
 
+        let document_stamps = collect_stamps(&[scene_path.clone(), track_store_path(&scene_path)]);
         let mut state = Self {
             scene_path,
             base_dir,
+            source,
+            asset_revision: 0,
+            plan_revision: 0,
+            document_error: None,
             graph,
             compiled,
             reflected,
+            focus_mode: false,
             playing: false,
             looping: true,
             frame: 0,
@@ -219,6 +232,7 @@ impl StudioState {
             in_drag_undo: false,
             last_poll: Instant::now(),
             file_stamps,
+            document_stamps,
         };
 
         state.load_layout();
@@ -246,6 +260,12 @@ impl StudioState {
 
     fn snap_tolerance(&self) -> f64 {
         (0.65 / self.graph.scene.fps.as_f64()).max(1e-3)
+    }
+
+    fn mark_edited(&mut self) {
+        self.dirty = true;
+        self.plan_revision = self.plan_revision.wrapping_add(1);
+        self.scene_revision = self.scene_revision.wrapping_add(1);
     }
 
     fn push_undo(&mut self) {
@@ -299,8 +319,7 @@ impl StudioState {
         if let Ok(compiled) = validate::compile(&self.graph, self.inspect_node.as_ref()) {
             self.compiled = compiled;
         }
-        self.dirty = true;
-        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.mark_edited();
     }
 
     fn clamp_selected_track_and_key(&mut self) {
@@ -368,8 +387,7 @@ impl StudioState {
                 ExecutionMode::Timeline
             }
         };
-        self.dirty = true;
-        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.mark_edited();
     }
 
     pub fn cycle_audio_input_device(&mut self) {
@@ -389,6 +407,7 @@ impl StudioState {
             Ok(active) => {
                 if active && self.graph.scene.mode == ExecutionMode::Timeline {
                     self.graph.scene.mode = ExecutionMode::Stateful;
+                    self.plan_revision = self.plan_revision.wrapping_add(1);
                 }
                 self.last_error = None;
                 self.scene_revision = self.scene_revision.wrapping_add(1);
@@ -415,6 +434,7 @@ impl StudioState {
     pub fn set_switch_override(&mut self, node_id: &NodeId, case_idx: Option<usize>) {
         if case_idx.is_some() && self.graph.scene.mode == ExecutionMode::Timeline {
             self.graph.scene.mode = ExecutionMode::Stateful;
+            self.plan_revision = self.plan_revision.wrapping_add(1);
         }
         self.switch_overrides.insert(node_id.clone(), case_idx);
         self.scene_revision = self.scene_revision.wrapping_add(1);
@@ -423,27 +443,17 @@ impl StudioState {
     /// Active branch index for a [`NodeKind::Switch`] at the current playhead/override state.
     pub fn resolved_switch_index(&self, node_id: &NodeId) -> Option<usize> {
         let node = self.graph.node(node_id)?;
-        let NodeKind::Switch {
-            selector, cases, ..
-        } = &node.kind
-        else {
-            return None;
-        };
-        if self.graph.scene.mode == ExecutionMode::Stateful
-            && let Some(Some(ov)) = self.switch_overrides.get(node_id)
-            && *ov < cases.len()
-        {
-            return Some(*ov);
-        }
-        let val = selector.eval_with_tracks(self.current_sample().seconds(), &self.graph.tracks);
-        let raw_idx = match val {
-            ParamValue::Int(i) => i,
-            ParamValue::Uint(u) => i32::try_from(u).unwrap_or(-1),
-            ParamValue::Float(f) => f.round() as i32,
-            ParamValue::Bool(b) => i32::from(b),
-            _ => -1,
-        };
-        usize::try_from(raw_idx).ok().filter(|&i| i < cases.len())
+        let tracks = self
+            .audio
+            .is_live_input_active()
+            .then(|| self.audio.live_tracks());
+        sheaf_engine::executor::switch_index(
+            &self.graph,
+            node,
+            self.current_sample().seconds(),
+            self.switch_overrides.get(node_id).copied().flatten(),
+            tracks.as_ref(),
+        )
     }
 
     pub fn step_frame(&mut self, delta: i64) {
@@ -486,66 +496,13 @@ impl StudioState {
         match validate::compile(&self.graph, target.as_ref()) {
             Ok(compiled) => {
                 self.inspect_node = target;
+                self.plan_revision = self.plan_revision.wrapping_add(1);
                 self.compiled = compiled;
                 self.last_error = None;
                 self.scene_revision = self.scene_revision.wrapping_add(1);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
-            }
-        }
-    }
-
-    pub fn check_hot_reload(&mut self) -> bool {
-        if self.last_poll.elapsed() < Duration::from_millis(250) {
-            return false;
-        }
-        self.last_poll = Instant::now();
-        let watched = watched_files(&self.scene_path, &self.base_dir, &self.graph);
-        let current = collect_stamps(&watched);
-        if current == self.file_stamps {
-            return false;
-        }
-        self.file_stamps = current;
-        self.reload_from_disk()
-    }
-
-    pub fn reload_from_disk(&mut self) -> bool {
-        match load_and_reflect(&self.scene_path, &self.base_dir, self.inspect_node.as_ref()) {
-            Ok((graph, compiled, reflected)) => {
-                self.total_frames = graph
-                    .scene
-                    .fps
-                    .frame_count(graph.scene.duration)
-                    .map_or(1, |n| n.max(1));
-                self.frame = self.frame.min(self.total_frames.saturating_sub(1));
-                if graph.node(&self.selected_node).is_none() {
-                    self.selected_node = graph.output.clone();
-                }
-                self.graph = graph;
-                self.compiled = compiled;
-                self.reflected = reflected;
-                self.ensure_graph_layout();
-                self.clamp_selected_track_and_key();
-                let audio_err = self
-                    .audio
-                    .load_from_graph(&self.graph, &self.base_dir)
-                    .err();
-                self.undo_stack.clear();
-                self.redo_stack.clear();
-                self.file_stamps = collect_stamps(&watched_files(
-                    &self.scene_path,
-                    &self.base_dir,
-                    &self.graph,
-                ));
-                self.last_error = audio_err.map(|e| format!("{e:#}"));
-                self.dirty = false;
-                self.scene_revision = self.scene_revision.wrapping_add(1);
-                true
-            }
-            Err(err) => {
-                self.last_error = Some(format!("{err:#}"));
-                true
             }
         }
     }
@@ -857,8 +814,7 @@ impl StudioState {
         if self.drawer_mode == AnimDrawerMode::Collapsed {
             self.drawer_mode = AnimDrawerMode::Curve;
         }
-        self.dirty = true;
-        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.mark_edited();
     }
 
     fn unique_track_id(&self, base: &str) -> TrackId {
@@ -977,8 +933,7 @@ impl StudioState {
                 self.set_node_param_expr(node_id, target, ParamExpr::Const(next));
             }
         }
-        self.dirty = true;
-        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.mark_edited();
     }
 
     pub fn set_node_align(&mut self, node_id: &NodeId, align: TextAlign) {
@@ -995,8 +950,7 @@ impl StudioState {
                 NodeKind::Text { align: a, .. } | NodeKind::Typst { align: a, .. } => *a = align,
                 _ => return,
             }
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
         }
     }
 
@@ -1018,8 +972,7 @@ impl StudioState {
                 BlendMode::Multiply => BlendMode::Screen,
                 BlendMode::Screen => BlendMode::Over,
             };
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
         }
     }
 
@@ -1042,8 +995,7 @@ impl StudioState {
             && let Some(key) = curve.keys.get_mut(kidx)
         {
             key.interp = interp;
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
         }
     }
 
@@ -1074,8 +1026,7 @@ impl StudioState {
                 curve.keys[kidx].out_handle = out_h;
             }
             curve.keys[kidx].handle_mode = mode;
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
         }
     }
 
@@ -1103,8 +1054,7 @@ impl StudioState {
             && curve.remove_key(kidx)
         {
             self.selected_key = Some(kidx.min(curve.keys.len().saturating_sub(1)));
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
             return true;
         }
         false
@@ -1123,8 +1073,7 @@ impl StudioState {
             let v = curve.eval(t);
             let idx = curve.upsert_key(t, v, tol);
             self.selected_key = Some(idx);
-            self.dirty = true;
-            self.scene_revision = self.scene_revision.wrapping_add(1);
+            self.mark_edited();
             return true;
         }
         false
@@ -1293,43 +1242,11 @@ impl StudioState {
                             }
                         }
                     }
-                    self.dirty = true;
-                    self.scene_revision = self.scene_revision.wrapping_add(1);
+                    self.mark_edited();
                 }
                 if phase == rune::Phase::Up {
                     self.drag_target = None;
                 }
-            }
-        }
-    }
-
-    pub fn save_scene(&mut self) {
-        let ext = self
-            .scene_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        let mut res = save_track_store(&self.scene_path, &self.graph);
-        if res.is_ok() && ext.eq_ignore_ascii_case("sheaf") {
-            let formatted = dsl::format_graph(&self.graph);
-            res = std::fs::write(&self.scene_path, formatted)
-                .with_context(|| format!("write {}", self.scene_path.display()));
-        }
-
-        match res {
-            Ok(()) => {
-                self.dirty = false;
-                self.last_error = None;
-                self.file_stamps = collect_stamps(&watched_files(
-                    &self.scene_path,
-                    &self.base_dir,
-                    &self.graph,
-                ));
-                self.save_layout();
-            }
-            Err(err) => {
-                self.last_error = Some(format!("save failed: {err:#}"));
             }
         }
     }
@@ -1497,68 +1414,4 @@ fn compute_auto_graph_layout(graph: &Graph) -> HashMap<NodeId, [f32; 2]> {
         }
     }
     positions
-}
-
-fn load_and_reflect(
-    scene_path: &Path,
-    base_dir: &Path,
-    inspect_node: Option<&NodeId>,
-) -> Result<(Graph, CompiledGraph, HashMap<NodeId, ReflectedShader>)> {
-    let graph = load_graph(scene_path)?;
-    let target = inspect_node.filter(|id| graph.node(id).is_some());
-    let compiled = validate::compile(&graph, target)?;
-
-    let mut reflected = HashMap::new();
-    for node in &graph.nodes {
-        if let NodeKind::Shader {
-            path,
-            entry,
-            inputs,
-            ..
-        } = &node.kind
-        {
-            let full_path = base_dir.join(path);
-            let wgsl = std::fs::read_to_string(&full_path)
-                .with_context(|| format!("read WGSL {}", full_path.display()))?;
-            let refl = reflect_wgsl(&wgsl, entry.as_deref())
-                .with_context(|| format!("reflect `{}` ({})", node.id, full_path.display()))?;
-            validate_shader_wires(node.id.as_str(), inputs, &refl)?;
-            reflected.insert(node.id.clone(), refl);
-        }
-    }
-
-    Ok((graph, compiled, reflected))
-}
-
-fn watched_files(scene_path: &Path, base_dir: &Path, graph: &Graph) -> Vec<PathBuf> {
-    let mut paths = vec![scene_path.to_path_buf(), track_store_path(scene_path)];
-    for clip in &graph.audio {
-        paths.push(base_dir.join(&clip.path));
-    }
-    for node in &graph.nodes {
-        match &node.kind {
-            NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
-                paths.push(base_dir.join(path));
-            }
-            NodeKind::Text {
-                font: Some(path), ..
-            } => {
-                paths.push(base_dir.join(path));
-            }
-            _ => {}
-        }
-    }
-    paths
-}
-
-fn collect_stamps(paths: &[PathBuf]) -> HashMap<PathBuf, (SystemTime, u64)> {
-    let mut map = HashMap::new();
-    for p in paths {
-        if let Ok(meta) = std::fs::metadata(p)
-            && let Ok(mtime) = meta.modified()
-        {
-            map.insert(p.clone(), (mtime, meta.len()));
-        }
-    }
-    map
 }

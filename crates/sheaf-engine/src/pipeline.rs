@@ -5,6 +5,7 @@ use crate::reflect::{ReflectedShader, reflect_wgsl};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 /// Linear HDR intermediate texture format shared across all render-graph passes.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -148,7 +149,7 @@ struct CacheKey {
 /// Content-hashed cache of reflected and compiled WGSL render pipelines.
 #[derive(Default)]
 pub struct PipelineCache {
-    passes: HashMap<CacheKey, CompiledShaderPass>,
+    passes: HashMap<CacheKey, Arc<CompiledShaderPass>>,
 }
 
 impl PipelineCache {
@@ -160,6 +161,19 @@ impl PipelineCache {
         entry: Option<&str>,
         target_format: wgpu::TextureFormat,
     ) -> Result<&CompiledShaderPass> {
+        Ok(self
+            .shared(device, label, source, entry, target_format)?
+            .as_ref())
+    }
+
+    pub(crate) fn shared(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        entry: Option<&str>,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<&Arc<CompiledShaderPass>> {
         let hash = *blake3::hash(source.as_bytes()).as_bytes();
         let key = CacheKey {
             hash,
@@ -169,7 +183,7 @@ impl PipelineCache {
 
         if !self.passes.contains_key(&key) {
             let compiled = compile_shader_pass(device, label, source, entry, target_format)?;
-            self.passes.insert(key.clone(), compiled);
+            self.passes.insert(key.clone(), Arc::new(compiled));
         }
 
         Ok(&self.passes[&key])
@@ -257,7 +271,11 @@ fn compile_shader_pass(
             buffers: &[],
         },
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology: if reflected.ribbons.is_some() {
+                wgpu::PrimitiveTopology::TriangleStrip
+            } else {
+                wgpu::PrimitiveTopology::TriangleList
+            },
             cull_mode: None,
             ..Default::default()
         },
@@ -269,7 +287,14 @@ fn compile_shader_pass(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
-                blend: None,
+                blend: reflected.ribbons.map(|_| wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

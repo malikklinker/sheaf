@@ -1,5 +1,5 @@
 //! Obsidian-inspired native Rune UI for `sheaf-studio`:
-//! floating Dynamic Island chrome, borderless pass & track lists, OLED canvas,
+//! full-width toolbar, borderless pass & track lists, OLED canvas,
 //! hairline-separated Naga inspector with non-destructive keyframing diamonds,
 //! collapsible Dopesheet, and interactive GPU `Shape` Blender F-Curve Graph Editor.
 
@@ -14,13 +14,13 @@ use sheaf_graph::{
 };
 use std::collections::{HashMap, HashSet};
 
-const TS_WORDMARK: TextStyle = TextStyle::new(12.5, 600.0);
-const TS_SECTION: TextStyle = TextStyle::new(10.5, 600.0);
-const TS_ROW: TextStyle = TextStyle::new(12.5, 500.0);
-const TS_LABEL: TextStyle = TextStyle::new(12.0, 500.0);
-const TS_BTN: TextStyle = TextStyle::new(11.5, 500.0);
-const TS_MONO: TextStyle = TextStyle::new(11.5, 500.0).mono();
-const TS_MICRO: TextStyle = TextStyle::new(10.5, 400.0).mono();
+const TS_WORDMARK: TextStyle = TextStyle::new(17.0, 700.0);
+const TS_SECTION: TextStyle = TextStyle::new(11.5, 600.0);
+const TS_ROW: TextStyle = TextStyle::new(14.0, 500.0);
+const TS_LABEL: TextStyle = TextStyle::new(13.0, 500.0);
+const TS_BTN: TextStyle = TextStyle::new(12.5, 500.0);
+const TS_DETAIL: TextStyle = TextStyle::new(12.5, 500.0);
+const TS_MICRO: TextStyle = TextStyle::new(11.5, 450.0);
 
 const CURVE_VB_W: f32 = 840.0;
 const CURVE_VB_H: f32 = 172.0;
@@ -30,7 +30,7 @@ fn accent_fg(t: &StudioTheme) -> Color {
     if lum > 0.36 { t.bg } else { Color::WHITE }
 }
 
-/// Replaces math glyphs absent from typical UI monospace faces and caps subtitle width.
+/// Replaces math glyphs absent from some UI fonts and caps subtitle width.
 fn format_pass_subtitle(raw: &str, max_chars: usize) -> String {
     let cleaned = raw
         .replace('∨', "v")
@@ -113,7 +113,7 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .fill(t.bg)
         .child(header_strip(s));
 
-    if let Some(err) = &s.last_error {
+    if let Some(err) = s.document_error.as_ref().or(s.last_error.as_ref()) {
         let line = err.lines().next().unwrap_or(err.as_str()).to_string();
         root = root.child(
             row()
@@ -131,6 +131,10 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
                         .color(t.danger),
                 ),
         );
+    }
+
+    if s.focus_mode {
+        return root.child(viewport_panel(s)).child(transport_bar(s));
     }
 
     let workspace = row()
@@ -161,88 +165,77 @@ fn header_strip(s: &StudioState) -> El {
 
     let is_stateful = s.graph.scene.mode == ExecutionMode::Stateful;
 
-    let mut island = row()
-        .key("dynamic-island")
-        .h(34.0)
-        .px(12.0)
-        .radius(17.0)
+    let document = if scene_name.starts_with("scene.") {
+        s.scene_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(scene_name)
+    } else {
+        scene_name
+    };
+    let mut mark = Shape::new().view_box(26., 26.);
+    for i in 0..5 {
+        let offset = (i as f32 - 2.) * 4.5;
+        let points: Vec<_> = (0..=24)
+            .map(|step| {
+                let y = step as f32 / 24.;
+                [
+                    13. + offset * (y * std::f32::consts::PI).cos(),
+                    2. + y * 22.,
+                ]
+            })
+            .collect();
+        mark = mark.stroke(points, 1.45, t.text);
+    }
+    let mut bar = row()
+        .key("header-strip")
+        .w_full()
+        .h(52.)
+        .px(16.)
+        .gap(13.)
         .center_y()
-        .gap(9.0)
         .fill(t.surface)
-        .border(1.0, t.border())
+        .border_sides([0., 0., 1., 0.], t.border())
         .child(
             row()
-                .key("theme-dot")
-                .size(20.0, 20.0)
-                .radius(10.0)
-                .items_center()
-                .justify_center()
-                .hover_fill(t.hover_bg())
-                .on_press(|s: &mut StudioState| s.cycle_theme())
-                .child(
-                    el().size(9.0, 9.0)
-                        .radius(4.5)
-                        .fill(t.accent)
-                        .border(1.0, t.text.alpha(0.28)),
-                ),
-        )
-        .child(
-            row()
-                .key("hdr-scene")
+                .key("theme")
+                .gap(7.)
                 .center_y()
-                .gap(7.0)
-                .child(text("sheaf").font(TS_WORDMARK).color(t.text))
-                .child(
-                    text(if s.preview_scale < 0.99 {
-                        format!(
-                            "{scene_name} · {}×{} (½×) · {}fps",
-                            s.graph.scene.width, s.graph.scene.height, s.graph.scene.fps
-                        )
-                    } else {
-                        format!(
-                            "{scene_name} · {}×{} · {}fps",
-                            s.graph.scene.width, s.graph.scene.height, s.graph.scene.fps
-                        )
-                    })
-                    .font(TS_MICRO)
-                    .color(t.subtext),
-                ),
+                .on_press(|s: &mut StudioState| s.cycle_theme())
+                .child(el().size(26., 26.).shape(mark))
+                .child(text("sheaf").font(TS_WORDMARK).color(t.text)),
         )
-        .child(v_divider(t, 12.0));
-
+        .child(v_divider(t, 20.))
+        .child(
+            text(format_pass_subtitle(document, 22))
+                .font(TS_ROW)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "{} × {}   {} fps",
+                s.graph.scene.width, s.graph.scene.height, s.graph.scene.fps
+            ))
+            .font(TS_MICRO)
+            .color(t.muted),
+        );
     if let Some(insp) = &s.inspect_node {
-        island = island.child(
+        bar = bar.child(
             el().key("route-pill")
-                .px(8.0)
-                .py(3.0)
-                .radius(10.0)
-                .fill(t.accent.alpha(0.14))
-                .hover_fill(t.accent.alpha(0.22))
+                .px(7.)
+                .py(4.)
+                .radius(4.)
+                .fill(t.accent.alpha(0.11))
                 .on_press(|s: &mut StudioState| s.set_inspect_node(None))
                 .child(
-                    text(format!(
-                        "● {insp} × · {}p · {}/{} pool",
-                        s.last_pass_count, s.last_pool_stats.allocated, s.last_pool_stats.peak_live
-                    ))
-                    .font(TS_MICRO)
-                    .color(t.accent),
+                    text(format!("{}   ×", format_pass_subtitle(&insp.0, 14)))
+                        .font(TS_DETAIL)
+                        .color(t.accent),
                 ),
         );
-    } else {
-        island = island.child(
-            text(format!(
-                "{} · {}p · {}/{} pool",
-                s.graph.output,
-                s.last_pass_count,
-                s.last_pool_stats.allocated,
-                s.last_pool_stats.peak_live
-            ))
-            .key("route-status")
-            .font(TS_MICRO)
-            .color(t.subtext),
-        );
     }
-
+    bar = bar.child(spacer().grow(1.));
     let mut actions = row()
         .key("hdr-actions")
         .center_y()
@@ -271,7 +264,7 @@ fn header_strip(s: &StudioState) -> El {
                 el().key("mic-dev-btn")
                     .px(6.0)
                     .py(3.5)
-                    .radius(7.0)
+                    .radius(4.0)
                     .fill(t.elevated)
                     .hover_fill(t.hover_bg())
                     .on_press(|s: &mut StudioState| s.cycle_audio_input_device())
@@ -282,81 +275,105 @@ fn header_strip(s: &StudioState) -> El {
                     ),
             );
     }
+    actions = actions.child(ghost_pill(
+        t,
+        "scale-btn",
+        if s.preview_scale < 0.99 {
+            "½×"
+        } else {
+            "1×"
+        },
+        s.preview_scale < 0.99,
+        |s| s.toggle_preview_scale(),
+    ));
+    if !s.focus_mode {
+        if s.drawer_mode == AnimDrawerMode::Collapsed {
+            actions = actions
+                .child(ghost_pill(t, "graph-btn", "Graph", false, |s| {
+                    s.drawer_mode = AnimDrawerMode::Graph
+                }))
+                .child(ghost_pill(t, "dope-btn", "Dopesheet", false, |s| {
+                    s.drawer_mode = AnimDrawerMode::Dopesheet
+                }))
+                .child(ghost_pill(t, "curve-btn", "Curve", false, |s| {
+                    s.drawer_mode = AnimDrawerMode::Curve
+                }));
+        } else {
+            actions = actions.child(ghost_pill(t, "close-drawer", "Hide editor", false, |s| {
+                s.drawer_mode = AnimDrawerMode::Collapsed
+            }));
+        }
+    }
     actions = actions
+        .child(v_divider(t, 16.))
         .child(ghost_pill(
             t,
-            "scale-btn",
-            if s.preview_scale < 0.99 {
-                "½×"
-            } else {
-                "1×"
-            },
-            s.preview_scale < 0.99,
-            |s| s.toggle_preview_scale(),
-        ))
-        .child(ghost_pill(
-            t,
-            "graph-btn",
-            "Graph",
-            s.drawer_mode == AnimDrawerMode::Graph,
-            |s| {
-                s.drawer_mode = if s.drawer_mode == AnimDrawerMode::Graph {
-                    AnimDrawerMode::Collapsed
-                } else {
-                    AnimDrawerMode::Graph
-                };
-            },
-        ))
-        .child(ghost_pill(
-            t,
-            "dope-btn",
-            "Dope",
-            s.drawer_mode == AnimDrawerMode::Dopesheet,
-            |s| {
-                s.drawer_mode = if s.drawer_mode == AnimDrawerMode::Dopesheet {
-                    AnimDrawerMode::Collapsed
-                } else {
-                    AnimDrawerMode::Dopesheet
-                };
-            },
-        ))
-        .child(ghost_pill(
-            t,
-            "curve-btn",
-            "Curve",
-            s.drawer_mode == AnimDrawerMode::Curve,
-            |s| {
-                s.drawer_mode = if s.drawer_mode == AnimDrawerMode::Curve {
-                    AnimDrawerMode::Collapsed
-                } else {
-                    AnimDrawerMode::Curve
-                };
-            },
+            "focus",
+            if s.focus_mode { "Exit focus" } else { "Focus" },
+            s.focus_mode,
+            |s| s.focus_mode = !s.focus_mode,
         ))
         .child(ghost_pill(t, "reload-btn", "Reload", false, |s| {
             s.reload_from_disk();
         }))
-        .child(ghost_pill(
-            t,
-            "save-btn",
-            if s.dirty { "Save •" } else { "Save" },
-            s.dirty,
-            |s| s.save_scene(),
-        ));
+        .child(
+            el().key("save")
+                .px(16.)
+                .py(6.)
+                .radius(5.)
+                .fill(if s.dirty { t.accent } else { t.overlay })
+                .hover_brightness(1.18)
+                .on_press(|s: &mut StudioState| s.save_scene())
+                .child(
+                    text(if s.dirty { "Save •" } else { "Save" })
+                        .font(TS_BTN)
+                        .color(if s.dirty { accent_fg(t) } else { t.text }),
+                ),
+        );
+    bar.child(actions)
+}
 
-    island = island.child(v_divider(t, 12.0)).child(actions);
-
-    row()
-        .key("header-strip")
-        .w_full()
-        .h(48.0)
-        .px(14.0)
-        .center_y()
-        .fill(t.bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline())
-        .child(spacer().grow(1.0))
-        .child(island)
-        .child(spacer().grow(1.0))
+fn pass_symbol(kind: &NodeKind, color: Color) -> El {
+    let mut glyph = Shape::new().view_box(20., 20.);
+    match kind {
+        NodeKind::Shader { .. } => {
+            for j in [0., 4., 8.] {
+                glyph = glyph.stroke(
+                    [[2., 8. + j], [7., 4. + j], [13., 8. + j], [18., 4. + j]],
+                    1.35,
+                    color,
+                );
+            }
+        }
+        NodeKind::Typst { .. } | NodeKind::Text { .. } => {
+            glyph = glyph
+                .stroke([[3., 7.], [3., 4.], [17., 4.], [17., 7.]], 1.6, color)
+                .line([10., 4.], [10., 16.], 1.6, LineCap::Butt, color)
+                .line([6., 16.], [14., 16.], 1.6, LineCap::Butt, color);
+        }
+        NodeKind::Composite { .. } => {
+            glyph = glyph.stroke_with(
+                [[2., 7.], [10., 3.], [18., 7.], [10., 11.]],
+                true,
+                1.4,
+                LineCap::Round,
+                color,
+            );
+            for y in [10.5, 14.] {
+                glyph = glyph.stroke([[2., y], [10., y + 4.], [18., y]], 1.4, color);
+            }
+        }
+        _ => {
+            glyph = glyph.stroke_with(
+                [[2., 10.], [10., 2.], [18., 10.], [10., 18.]],
+                true,
+                1.5,
+                LineCap::Round,
+                color,
+            )
+        }
+    }
+    el().size(18., 18.).shape(glyph)
 }
 
 fn pass_graph_panel(s: &StudioState) -> El {
@@ -379,137 +396,94 @@ fn pass_graph_panel(s: &StudioState) -> El {
         let is_selected = node_id == s.selected_node;
         let is_viewed = &node_id == active_view_id;
 
-        let (kind_tag, subtitle) = match &node.kind {
-            NodeKind::Shader { path, inputs, .. } => {
-                let short_path = path.strip_prefix("shaders/").unwrap_or(path);
-                let sub = if inputs.is_empty() {
-                    short_path.to_string()
+        let subtitle = match &node.kind {
+            NodeKind::Shader { path, .. } => {
+                if let Some(draw) = s.reflected.get(&node_id).and_then(|shader| shader.ribbons) {
+                    format!("{} × {} segments", draw.instances, draw.segments)
                 } else {
-                    let sources: Vec<&str> = inputs.values().map(|n| n.0.as_str()).collect();
-                    format!("← {} · {short_path}", sources.join(","))
-                };
-                ("wgsl", sub)
+                    path.strip_prefix("shaders/").unwrap_or(path).to_owned()
+                }
             }
-            NodeKind::Composite { base, layers } => {
-                ("comp", format!("← {base} + {}", layers.len()))
-            }
-            NodeKind::Text { content, .. } => ("text", content.replace('\n', " ")),
-            NodeKind::Typst { source, .. } => ("typ", source.replace('\n', " ")),
+            NodeKind::Composite { base, layers } => format!(
+                "{base} + {} layer{}",
+                layers.len(),
+                if layers.len() == 1 { "" } else { "s" }
+            ),
+            NodeKind::Text { content, .. } => content.replace('\n', " "),
+            NodeKind::Typst { ppi, .. } => format!("Typst · {ppi:.0} ppi"),
             NodeKind::Overlay { path, .. } => {
-                let short = path.strip_prefix("overlays/").unwrap_or(path);
-                ("img", short.to_string())
+                path.strip_prefix("overlays/").unwrap_or(path).to_owned()
             }
-            NodeKind::Feedback { source, .. } => ("feed", format!("← prev({source})")),
+            NodeKind::Feedback { source, .. } => format!("Previous · {source}"),
             NodeKind::Switch { cases, default, .. } => {
-                let active_branch = s
+                let branch = s
                     .resolved_switch_index(&node_id)
                     .and_then(|idx| cases.get(idx))
                     .unwrap_or(default);
-                ("sw", format!("⇒ {active_branch} ({} cases)", cases.len()))
+                format!("{branch} · {} cases", cases.len())
             }
         };
 
         let sel_id = node_id.clone();
         let view_id = node_id.clone();
 
-        let mut row_el = col()
+        let ink = if is_selected { t.accent } else { t.subtext };
+        let row_el = row()
             .key(format!("pass-row-{}", node_id.0))
             .w_full()
-            .px(10.0)
-            .py(6.5)
-            .gap(2.5)
-            .radius(8.0)
+            .px(9.)
+            .py(9.)
+            .center_y()
+            .gap(10.)
+            .radius(5.)
             .fill(if is_selected {
-                t.overlay
+                t.accent.alpha(0.095)
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(if is_selected { t.overlay } else { t.hover_bg() })
-            .on_press(move |s: &mut StudioState| {
-                s.selected_node = sel_id.clone();
-            });
-
-        if is_selected {
-            row_el = row_el.border(1.0, t.accent.alpha(0.32));
-        }
-
-        row_el = row_el
+            .hover_fill(t.hover_bg())
+            .on_press(move |s: &mut StudioState| s.selected_node = sel_id.clone())
+            .child(pass_symbol(&node.kind, ink))
             .child(
-                row()
-                    .key("row-top")
-                    .w_full()
-                    .center_y()
-                    .justify_between()
+                col()
+                    .gap(3.)
+                    .grow(1.)
+                    .min_w(0.)
                     .child(
-                        row()
-                            .key("row-id")
-                            .center_y()
-                            .gap(7.0)
-                            .child(el().size(6.0, 6.0).radius(3.0).fill(if is_viewed {
-                                t.accent
-                            } else {
-                                t.text.alpha(0.22)
-                            }))
-                            .child(text(node_id.0.clone()).font(TS_ROW).color(if is_selected {
-                                t.text
-                            } else {
-                                t.subtext
-                            })),
+                        text(format_pass_subtitle(&node_id.0, 17))
+                            .font(TS_ROW)
+                            .color(ink),
                     )
                     .child(
-                        row()
-                            .key("row-meta")
-                            .center_y()
-                            .gap(6.0)
-                            .child(text(kind_tag).font(TS_MICRO).color(t.muted))
-                            .child(
-                                el().key("view-toggle")
-                                    .px(5.0)
-                                    .py(1.5)
-                                    .radius(5.0)
-                                    .fill(if is_viewed {
-                                        t.accent.alpha(0.14)
-                                    } else {
-                                        Color::TRANSPARENT
-                                    })
-                                    .hover_fill(t.hover_bg())
-                                    .on_press(move |s: &mut StudioState| {
-                                        if s.inspect_node.as_ref() == Some(&view_id)
-                                            || view_id == s.graph.output
-                                        {
-                                            s.set_inspect_node(None);
-                                        } else {
-                                            s.set_inspect_node(Some(view_id.clone()));
-                                        }
-                                    })
-                                    .child(
-                                        text(if is_viewed { "live" } else { "view" })
-                                            .font(TS_MICRO)
-                                            .color(if is_viewed { t.accent } else { t.muted }),
-                                    ),
-                            ),
+                        text(format_pass_subtitle(&subtitle, 19))
+                            .font(TS_MICRO)
+                            .color(t.muted),
                     ),
             )
             .child(
-                row()
-                    .key("row-sub")
-                    .w_full()
-                    .pl(13.0)
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
+                el().key("view-toggle")
+                    .px(6.)
+                    .py(4.)
+                    .radius(4.)
+                    .fill(if is_viewed {
+                        t.accent.alpha(0.15)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(t.overlay)
+                    .on_press(move |s: &mut StudioState| {
+                        if s.inspect_node.as_ref() == Some(&view_id) || view_id == s.graph.output {
+                            s.set_inspect_node(None);
+                        } else {
+                            s.set_inspect_node(Some(view_id.clone()));
+                        }
+                    })
                     .child(
-                        text(format_pass_subtitle(&subtitle, 22))
-                            .font(TS_MICRO)
-                            .color(t.muted),
-                    )
-                    .child(
-                        text(format!("p{}→p{}", pass.pass_index, pass.last_use_pass))
-                            .font(TS_MICRO)
-                            .color(t.muted),
+                        text(if is_viewed { "Live" } else { "View" })
+                            .font(TS_BTN)
+                            .color(if is_viewed { t.accent } else { t.muted }),
                     ),
             );
-
         list = list.child(row_el);
     }
 
@@ -530,11 +504,15 @@ fn pass_graph_panel(s: &StudioState) -> El {
                 .px(6.0)
                 .center_y()
                 .justify_between()
-                .child(text("PASSES").font(TS_SECTION).color(t.muted))
+                .child(text("PASSES").font(TS_SECTION).color(t.subtext))
                 .child(
-                    text(format!("→ {}", s.compiled.target))
-                        .font(TS_MICRO)
-                        .color(t.subtext),
+                    text(format!(
+                        "{} / {}",
+                        s.last_pass_count,
+                        s.compiled.passes.len()
+                    ))
+                    .font(TS_MICRO)
+                    .color(t.subtext),
                 ),
         )
         .child(list);
@@ -555,6 +533,25 @@ fn pass_graph_panel(s: &StudioState) -> El {
                 TrackKind::Sampled(_) => "lut".to_string(),
             };
             let val_now = track.eval(cur_t);
+            let dur = s.graph.scene.duration;
+            let points: Vec<_> = (0..=32).map(|i| track.eval(dur * i as f64 / 32.)).collect();
+            let lo = points.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = points.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let preview = Shape::new().view_box(48., 16.).stroke(
+                points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, y)| {
+                        [
+                            i as f32 * 1.5,
+                            8. - (y - 0.5 * (lo + hi)) * 12. / (hi - lo).max(0.001),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+                1.25,
+                if is_sel { t.accent } else { t.muted },
+            );
+
             let pick_tid = tid.clone();
             tlist = tlist.child(
                 row()
@@ -562,7 +559,7 @@ fn pass_graph_panel(s: &StudioState) -> El {
                     .w_full()
                     .px(8.0)
                     .py(5.0)
-                    .radius(7.0)
+                    .radius(4.0)
                     .center_y()
                     .justify_between()
                     .fill(if is_sel {
@@ -588,15 +585,16 @@ fn pass_graph_panel(s: &StudioState) -> El {
                             } else {
                                 t.muted
                             }))
-                            .child(text(tid.0.clone()).font(TS_LABEL).color(if is_sel {
-                                t.text
-                            } else {
-                                t.subtext
-                            })),
+                            .child(
+                                text(format_pass_subtitle(&tid.0, 10))
+                                    .font(TS_LABEL)
+                                    .color(if is_sel { t.text } else { t.subtext }),
+                            ),
                     )
                     .child(
                         row()
                             .key("tr-right")
+                            .child(el().size(48., 16.).shape(preview))
                             .center_y()
                             .gap(6.0)
                             .child(
@@ -638,7 +636,7 @@ fn viewport_panel(s: &StudioState) -> El {
         .grow(1.0)
         .h_full()
         .min_h(0.0)
-        .padding(10.0)
+        .padding(if s.focus_mode { 0. } else { 10. })
         .fill(t.bg)
         .child(
             rune::effect(VIEWPORT_SLOT)
@@ -646,8 +644,7 @@ fn viewport_panel(s: &StudioState) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .radius(8.0)
-                .border(1.0, t.hairline()),
+                .radius(0.0),
         )
 }
 
@@ -767,7 +764,7 @@ fn inspector_panel(s: &StudioState) -> El {
                             .on_press(move |s: &mut StudioState| {
                                 s.selected_node = pick_base.clone();
                             })
-                            .child(text(base.0.clone()).font(TS_MONO).color(t.text))
+                            .child(text(base.0.clone()).font(TS_DETAIL).color(t.text))
                             .child(text("select →").font(TS_MICRO).color(t.muted)),
                     );
 
@@ -799,7 +796,7 @@ fn inspector_panel(s: &StudioState) -> El {
                                                 })
                                                 .child(
                                                     text(format!("L{idx} · {}", layer.source))
-                                                        .font(TS_MONO)
+                                                        .font(TS_DETAIL)
                                                         .color(t.text),
                                                 ),
                                         )
@@ -1053,7 +1050,11 @@ fn inspector_panel(s: &StudioState) -> El {
                 .center_y()
                 .justify_between()
                 .child(text("INSPECTOR").font(TS_SECTION).color(t.muted))
-                .child(text(s.selected_node.0.clone()).font(TS_MONO).color(t.text)),
+                .child(
+                    text(s.selected_node.0.clone())
+                        .font(TS_DETAIL)
+                        .color(t.text),
+                ),
         )
         .child(body)
 }
@@ -1092,7 +1093,7 @@ fn scalar_param_control(
 
     let mut right_row = row().key("p-right").center_y().gap(4.0).child(
         text(value_str)
-            .font(TS_MONO)
+            .font(TS_DETAIL)
             .color(if is_anim { t.accent } else { t.subtext }),
     );
     let can_step = cur_val
@@ -1310,16 +1311,6 @@ fn animation_drawer(s: &StudioState) -> El {
         .key("drawer-tabs")
         .center_y()
         .gap(4.0)
-        .child(
-            text(if mode == AnimDrawerMode::Graph {
-                "PASS GRAPH"
-            } else {
-                "ANIMATION"
-            })
-            .font(TS_SECTION)
-            .color(t.muted),
-        )
-        .child(v_divider(t, 10.0))
         .child(ghost_pill(
             t,
             "tab-graph",
@@ -1361,7 +1352,7 @@ fn animation_drawer(s: &StudioState) -> El {
     let mut header = row()
         .key("drawer-header")
         .w_full()
-        .h(32.0)
+        .h(38.0)
         .px(14.0)
         .center_y()
         .justify_between()
@@ -1371,16 +1362,9 @@ fn animation_drawer(s: &StudioState) -> El {
 
     let mut right_tools = row().key("drawer-tools").center_y().gap(4.0);
     if mode == AnimDrawerMode::Graph {
-        right_tools = right_tools
-            .child(
-                text("drag card · double-click to inspect")
-                    .font(TS_MICRO)
-                    .color(t.muted),
-            )
-            .child(v_divider(t, 10.0))
-            .child(handle_pill(t, "graph-reset", "Auto Layout", false, |s| {
-                s.reset_graph_layout();
-            }));
+        right_tools = right_tools.child(handle_pill(t, "graph-reset", "Auto Layout", false, |s| {
+            s.reset_graph_layout();
+        }));
     } else if mode == AnimDrawerMode::Curve
         && let Some(track) = s.selected_track_ref()
     {
@@ -1485,7 +1469,7 @@ fn animation_drawer(s: &StudioState) -> El {
     col()
         .key("animation-drawer")
         .w_full()
-        .h(248.0)
+        .h(232.0)
         .min_h(0.0)
         .fill(t.surface)
         .child(header)
@@ -1703,7 +1687,7 @@ fn graph_editor_view(s: &StudioState) -> El {
             .px(7.0)
             .py(5.0)
             .gap(2.0)
-            .radius(8.0)
+            .radius(5.0)
             .fill(if is_selected { t.overlay } else { t.surface })
             .hover_fill(if is_selected { t.overlay } else { t.elevated })
             .border(1.0, border_col)
@@ -1781,7 +1765,7 @@ fn graph_editor_view(s: &StudioState) -> El {
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .radius(8.0)
+                .radius(4.0)
                 .fill(t.bg)
                 .border(1.0, t.hairline())
                 .scroll_xy()
@@ -2341,7 +2325,7 @@ fn curve_editor_view(s: &StudioState) -> El {
             el().key("fcurve-canvas")
                 .grow(1.0)
                 .h_full()
-                .radius(8.0)
+                .radius(4.0)
                 .fill(t.bg)
                 .border(1.0, t.hairline())
                 .on_drag(|s: &mut StudioState, d: &mut Drag, _| {
@@ -2358,7 +2342,7 @@ fn transport_bar(s: &StudioState) -> El {
     let time_s = s.current_sample().seconds();
     let total_s = s.graph.scene.duration;
     let timecode = format!(
-        "{:>5} / {}   ·   {:.3}s / {:.2}s",
+        "{} / {}   ·   {:.3}s / {:.2}s",
         s.frame,
         s.total_frames.saturating_sub(1),
         time_s,
@@ -2370,10 +2354,28 @@ fn transport_bar(s: &StudioState) -> El {
         (s.frame as f32 / (s.total_frames - 1) as f32).clamp(0.0, 1.0)
     };
 
+    let transport_icon = |key: &str, sign: f32, home: bool, click: fn(&mut StudioState)| {
+        let x = |v: f32| 8. + sign * v;
+        let mut glyph = Shape::new().view_box(16., 16.);
+        if home {
+            glyph = glyph.fill([[x(-4.), 3.], [x(3.), 8.], [x(-4.), 13.]], t.subtext);
+        } else {
+            glyph = glyph.stroke([[x(-3.), 3.], [x(2.), 8.], [x(-3.), 13.]], 1.5, t.subtext);
+        }
+        glyph = glyph.line([x(5.), 3.], [x(5.), 13.], 1.5, LineCap::Round, t.subtext);
+        el().key(key.to_owned())
+            .size(24., 26.)
+            .radius(4.)
+            .items_center()
+            .justify_center()
+            .hover_fill(t.overlay)
+            .on_press(click)
+            .child(el().size(16., 16.).shape(glyph))
+    };
     let play_btn = row()
         .key("btn-play")
-        .size(28.0, 28.0)
-        .radius(14.0)
+        .size(34.0, 30.0)
+        .radius(4.0)
         .items_center()
         .justify_center()
         .fill(t.accent)
@@ -2386,15 +2388,42 @@ fn transport_bar(s: &StudioState) -> El {
                 .color(accent_fg(t)),
         );
 
-    let timeline = continuous_slider_phase(
-        t,
-        "timeline-scrubber",
-        frac,
-        |s: &mut StudioState, f: f32, _| {
-            s.set_frame_normalized(f);
-        },
-    )
-    .grow(1.0);
+    let timeline = if s.audio.waveform_peaks.is_empty() {
+        continuous_slider_phase(t, "timeline-scrubber", frac, |s: &mut StudioState, f, _| {
+            s.set_frame_normalized(f)
+        })
+    } else {
+        let mut wave = Shape::new().view_box(CURVE_VB_W, 32.);
+        for (i, &peak) in s.audio.waveform_peaks.iter().enumerate() {
+            let u = (i as f32 + 0.5) / s.audio.waveform_peaks.len() as f32;
+            let x = u * CURVE_VB_W;
+            let height = 1. + 11. * peak.clamp(0., 1.);
+            wave = wave.line(
+                [x, 16. - height],
+                [x, 16. + height],
+                1.7,
+                LineCap::Round,
+                if u <= frac {
+                    t.accent
+                } else {
+                    t.muted.alpha(0.58)
+                },
+            );
+        }
+        let x = frac * CURVE_VB_W;
+        wave = wave
+            .line([x, 0.], [x, 32.], 1.6, LineCap::Butt, t.text)
+            .fill([[x - 4., 0.], [x + 4., 0.], [x, 6.]], t.text);
+        el().key("wave-scrubber").h(32.).shape(wave).on_drag(
+            |s: &mut StudioState, d: &mut Drag, _| {
+                if !d.cancelled() {
+                    s.set_frame_normalized((d.x / d.w.max(1.)).clamp(0., 1.));
+                }
+            },
+        )
+    }
+    .grow(1.)
+    .min_w(0.);
 
     row()
         .key("transport-bar")
@@ -2410,18 +2439,18 @@ fn transport_bar(s: &StudioState) -> El {
                 .key("transport-btns")
                 .center_y()
                 .gap(4.0)
-                .child(ghost_pill(t, "btn-home", "|<", false, |s| {
+                .child(transport_icon("btn-home", -1., true, |s| {
                     s.playing = false;
                     s.set_frame(0);
                 }))
                 .child(ghost_pill(t, "btn-prev30", "-30", false, |s| {
                     s.step_frame(-30);
                 }))
-                .child(ghost_pill(t, "btn-prev", "<", false, |s| {
+                .child(transport_icon("btn-prev", -1., false, |s| {
                     s.step_frame(-1);
                 }))
                 .child(play_btn)
-                .child(ghost_pill(t, "btn-next", ">", false, |s| {
+                .child(transport_icon("btn-next", 1., false, |s| {
                     s.step_frame(1);
                 }))
                 .child(ghost_pill(t, "btn-next30", "+30", false, |s| {
@@ -2435,7 +2464,8 @@ fn transport_bar(s: &StudioState) -> El {
         .child(
             text(timecode)
                 .key("timecode")
-                .font(TS_MONO)
+                .w(184.)
+                .font(TS_DETAIL)
                 .color(t.subtext),
         )
 }
@@ -2494,7 +2524,7 @@ fn kv_section(t: &StudioTheme, title: &str, body_text: &str) -> El {
         .w_full()
         .gap(4.0)
         .child(text(title.to_string()).font(TS_SECTION).color(t.muted))
-        .child(text(body_text.to_string()).font(TS_MONO).color(t.subtext))
+        .child(text(body_text.to_string()).font(TS_DETAIL).color(t.subtext))
 }
 
 fn h_divider(t: &StudioTheme) -> El {
@@ -2515,7 +2545,7 @@ fn ghost_pill(
     el().key(key.to_string())
         .px(8.0)
         .py(4.0)
-        .radius(8.0)
+        .radius(4.0)
         .fill(if active {
             t.accent.alpha(0.14)
         } else {
@@ -2549,5 +2579,5 @@ fn mini_step(
         .fill(t.elevated)
         .hover_fill(t.overlay)
         .on_press(on_click)
-        .child(text(label.to_string()).font(TS_MONO).color(t.text))
+        .child(text(label.to_string()).font(TS_DETAIL).color(t.text))
 }
