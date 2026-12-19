@@ -47,6 +47,8 @@ pub struct CompiledPass {
 pub struct CompiledGraph {
     pub scene: SceneConfig,
     pub target: NodeId,
+    /// Pass to present, even when feedback producers run later.
+    pub target_pass: usize,
     pub passes: Vec<CompiledPass>,
     /// Pairs `(feedback_node_id, source_pass_index)` whose `source` output must be latched
     /// at the end of the frame to feed `feedback_node_id` on the next frame.
@@ -119,6 +121,24 @@ pub fn compile(graph: &Graph, target: Option<&NodeId>) -> Result<CompiledGraph, 
         &mut ordered_node_indices,
     );
 
+    // Follow temporal edges as additional roots, never as same-frame dependencies.
+    // A producer may itself read another feedback node, so visit appended passes too.
+    let target_pass = ordered_node_indices.len() - 1;
+    let mut cursor = 0;
+    while cursor < ordered_node_indices.len() {
+        let node = &graph.nodes[ordered_node_indices[cursor]];
+        if let NodeKind::Feedback { source, .. } = &node.kind {
+            collect_post_order(
+                graph,
+                &index_by_id,
+                index_by_id[source],
+                &mut visited,
+                &mut ordered_node_indices,
+            );
+        }
+        cursor += 1;
+    }
+
     let mut pass_by_node_idx = HashMap::with_capacity(ordered_node_indices.len());
     for (pass_idx, &node_idx) in ordered_node_indices.iter().enumerate() {
         pass_by_node_idx.insert(node_idx, pass_idx);
@@ -153,20 +173,14 @@ pub fn compile(graph: &Graph, target: Option<&NodeId>) -> Result<CompiledGraph, 
         }
     }
     let end_pass = passes.len().saturating_sub(1);
-    if let Some(last) = passes.last_mut() {
-        last.last_use_pass = end_pass;
-    }
+    passes[target_pass].last_use_pass = end_pass;
 
-    // Any reachable `Feedback` node whose `source` is also scheduled in this frame must keep
-    // `source`'s output texture alive until the end of the frame so the executor can latch it.
+    // Every reachable feedback source must remain live for the end-of-frame copy.
     let mut feedback_sources = Vec::new();
     for pass in &passes {
         let node = &graph.nodes[pass.node_index];
-        if let NodeKind::Feedback { source, .. } = &node.kind
-            && let Some(&src_node_idx) = index_by_id.get(source)
-            && let Some(&src_pass_idx) = pass_by_node_idx.get(&src_node_idx)
-        {
-            feedback_sources.push((node.id.clone(), src_pass_idx));
+        if let NodeKind::Feedback { source, .. } = &node.kind {
+            feedback_sources.push((node.id.clone(), pass_by_node_idx[&index_by_id[source]]));
         }
     }
     for &(_, src_pass_idx) in &feedback_sources {
@@ -176,6 +190,7 @@ pub fn compile(graph: &Graph, target: Option<&NodeId>) -> Result<CompiledGraph, 
     Ok(CompiledGraph {
         scene: graph.scene.clone(),
         target: target_id,
+        target_pass,
         passes,
         feedback_sources,
     })
@@ -363,6 +378,39 @@ mod tests {
 
         let err = compile(&graph, None).unwrap_err();
         assert!(matches!(err, GraphError::Cycle(_)));
+    }
+
+    #[test]
+    fn temporal_roots_are_transitive_and_do_not_replace_the_target() {
+        let feedback = |name: &str, source: &str| Node {
+            id: NodeId::from(name),
+            kind: NodeKind::Feedback {
+                source: NodeId::from(source),
+                init: None,
+            },
+            span: None,
+        };
+        let graph = Graph {
+            scene: SceneConfig::default(),
+            tracks: BTreeMap::new(),
+            audio: vec![],
+            nodes: vec![
+                feedback("prev", "older"),
+                feedback("older", "state"),
+                shader_node("state", &[("prev", "prev")]),
+                shader_node("dead", &[]),
+            ],
+            output: NodeId::from("prev"),
+        };
+        let plan = compile(&graph, None).unwrap();
+        assert_eq!(plan.passes.len(), 3);
+        assert_eq!(plan.passes[plan.target_pass].id, graph.output);
+        assert_eq!(plan.passes[2].depends_on, vec![plan.target_pass]);
+        assert!(plan.passes.iter().all(|pass| pass.last_use_pass == 2));
+        assert_eq!(
+            plan.feedback_sources,
+            vec![(NodeId::from("prev"), 1), (NodeId::from("older"), 2)]
+        );
     }
 
     #[test]

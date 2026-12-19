@@ -102,11 +102,19 @@ fn on_key(s: &mut StudioState, ev: &KeyEvent, _: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
-            s.reload_from_disk();
+            if ev.mods.shift {
+                s.discard_and_reload();
+            } else {
+                s.reload_from_disk();
+            }
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("s") => {
-            s.save_scene();
+            if ev.mods.shift {
+                s.save_copy();
+            } else {
+                s.save_scene();
+            }
             true
         }
         _ => false,

@@ -113,7 +113,7 @@ pub fn view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .fill(t.bg)
         .child(header_strip(s));
 
-    if let Some(err) = &s.last_error {
+    if let Some(err) = s.document_error.as_ref().or(s.last_error.as_ref()) {
         let line = err.lines().next().unwrap_or(err.as_str()).to_string();
         root = root.child(
             row()

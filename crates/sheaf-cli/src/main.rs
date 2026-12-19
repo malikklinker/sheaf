@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use sheaf_engine::assets::{FileStamps, collect_stamps, watched_files};
 use sheaf_engine::{
     Backend, CaptureSlot, ExportOptions, GpuOptions, ReflectedShader, RenderEngine,
     VideoEncoderKind, create_headless, decode_audio_file, enumerate_adapters, export_mp4,
@@ -9,9 +10,8 @@ use sheaf_engine::{
     validate_text_glyphs_with_font, write_png,
 };
 use sheaf_graph::{CompiledGraph, Graph, NodeId, NodeKind, Track, TrackKind, dsl, validate};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -121,6 +121,9 @@ enum Command {
     },
     /// Render a single frame from a .sheaf render graph to a PNG file.
     RenderFrame {
+        /// Replay earlier frames for accurate feedback history (can be slow).
+        #[arg(long)]
+        replay: bool,
         scene: PathBuf,
         #[arg(long, default_value_t = 0)]
         frame: u64,
@@ -137,6 +140,9 @@ enum Command {
     },
     /// Render a half-open frame range [start, end) to numbered PNG files.
     RenderRange {
+        /// Replay earlier frames for accurate feedback history (can be slow).
+        #[arg(long)]
+        replay: bool,
         scene: PathBuf,
         #[arg(long, default_value_t = 0)]
         start: u64,
@@ -175,6 +181,9 @@ enum Command {
     },
     /// Stream rendered frames to FFmpeg (`h264_nvenc` or `libx264`) to produce an MP4 video.
     Export {
+        /// Replay earlier frames for accurate feedback history (can be slow).
+        #[arg(long)]
+        replay: bool,
         scene: PathBuf,
         #[arg(long)]
         output: PathBuf,
@@ -240,6 +249,7 @@ fn main() -> Result<()> {
         } => cmd_sample(&scene, &track, steps),
         Command::AudioAnalyze { path, fps, steps } => cmd_audio_analyze(&path, fps, steps),
         Command::RenderFrame {
+            replay,
             scene,
             frame,
             output,
@@ -248,6 +258,7 @@ fn main() -> Result<()> {
             backend,
             allow_software,
         } => cmd_render_frame(
+            replay,
             &scene,
             frame,
             &output,
@@ -259,6 +270,7 @@ fn main() -> Result<()> {
             },
         ),
         Command::RenderRange {
+            replay,
             scene,
             start,
             end,
@@ -269,6 +281,7 @@ fn main() -> Result<()> {
             allow_software,
             overwrite,
         } => cmd_render_range(
+            replay,
             &scene,
             start,
             end,
@@ -303,6 +316,7 @@ fn main() -> Result<()> {
             },
         ),
         Command::Export {
+            replay,
             scene,
             output,
             start,
@@ -321,6 +335,7 @@ fn main() -> Result<()> {
             &output,
             node.as_deref(),
             ExportOptions {
+                replay,
                 start,
                 end,
                 encoder: encoder.into(),
@@ -724,6 +739,7 @@ fn cmd_audio_analyze(path: &Path, fps: f64, steps: usize) -> Result<()> {
 }
 
 fn cmd_render_frame(
+    replay: bool,
     scene_path: &Path,
     frame: u64,
     output: &Path,
@@ -743,7 +759,11 @@ fn cmd_render_frame(
 
     let (device, queue, adapter) = pollster::block_on(create_headless(&gpu_options))?;
     let mut engine = RenderEngine::new(device, queue);
-    let result = engine.render_frame(&graph, base_dir, sample, target.as_ref())?;
+    let prepared = engine.prepare(&graph, base_dir, target.as_ref())?;
+    if replay {
+        engine.replay_before(&prepared, frame, 1.0)?;
+    }
+    let result = engine.render_prepared(&prepared, sample, 1.0)?;
     let pixels = read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
     write_png(output, result.size, &pixels)?;
 
@@ -768,6 +788,7 @@ fn cmd_render_frame(
 }
 
 fn cmd_render_range(
+    replay: bool,
     scene_path: &Path,
     start: u64,
     end: Option<u64>,
@@ -803,9 +824,13 @@ fn cmd_render_range(
     let mut engine = RenderEngine::new(device, queue);
     let mut slot = CaptureSlot::default();
 
+    let prepared = engine.prepare(&graph, base_dir, target.as_ref())?;
+    if replay {
+        engine.replay_before(&prepared, start, 1.0)?;
+    }
     for frame in start..end {
         let sample = graph.scene.fps.sample(frame);
-        let result = engine.render_frame(&graph, base_dir, sample, target.as_ref())?;
+        let result = engine.render_prepared(&prepared, sample, 1.0)?;
         let pixels =
             slot.read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
         let out_path = output_dir.join(format!("frame-{frame:06}.png"));
@@ -843,8 +868,8 @@ fn cmd_watch(
         output.display()
     );
 
-    let mut last_stamps: HashMap<PathBuf, (SystemTime, u64)> = HashMap::new();
-    let mut watched_paths = vec![scene_path.to_path_buf()];
+    let mut last_stamps = FileStamps::new();
+    let mut watched_paths = vec![scene_path.to_path_buf(), track_store_path(scene_path)];
 
     loop {
         let current = collect_stamps(&watched_paths);
@@ -887,44 +912,12 @@ fn try_watch_render(
     let clamped_frame = frame.min(total.saturating_sub(1));
     let sample = graph.scene.fps.sample(clamped_frame);
 
-    let mut paths = vec![scene_path.to_path_buf()];
-    let tracks_path = track_store_path(scene_path);
-    if tracks_path.exists() {
-        paths.push(tracks_path);
-    }
-    for clip in &graph.audio {
-        paths.push(base_dir.join(&clip.path));
-    }
-    for node in &graph.nodes {
-        match &node.kind {
-            NodeKind::Shader { path, .. } | NodeKind::Overlay { path, .. } => {
-                paths.push(base_dir.join(path));
-            }
-            NodeKind::Text {
-                font: Some(path), ..
-            } => {
-                paths.push(base_dir.join(path));
-            }
-            _ => {}
-        }
-    }
-
+    let paths = watched_files(scene_path, base_dir, &graph);
+    engine.invalidate_assets();
     let result = engine.render_frame(&graph, base_dir, sample, target)?;
     let pixels = slot.read_rgba8(&engine.device, &engine.queue, &result.texture, result.size)?;
     write_png(output, result.size, &pixels)?;
     Ok(paths)
-}
-
-fn collect_stamps(paths: &[PathBuf]) -> HashMap<PathBuf, (SystemTime, u64)> {
-    let mut map = HashMap::new();
-    for p in paths {
-        if let Ok(meta) = std::fs::metadata(p)
-            && let Ok(mtime) = meta.modified()
-        {
-            map.insert(p.clone(), (mtime, meta.len()));
-        }
-    }
-    map
 }
 
 fn cmd_export(

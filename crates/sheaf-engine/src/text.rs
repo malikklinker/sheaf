@@ -24,8 +24,15 @@ fn math_font() -> &'static Font {
     })
 }
 
+static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Font>>>> = OnceLock::new();
+
+pub(crate) fn clear_font_cache() {
+    if let Some(cache) = CACHE.get() {
+        cache.lock().expect("font cache lock").clear();
+    }
+}
+
 fn load_custom_font(path: &Path) -> Result<Arc<Font>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Font>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let canonical = path.to_path_buf();
     if let Some(existing) = cache.lock().expect("font cache lock").get(&canonical) {

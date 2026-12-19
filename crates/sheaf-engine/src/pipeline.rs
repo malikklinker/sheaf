@@ -5,6 +5,7 @@ use crate::reflect::{ReflectedShader, reflect_wgsl};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 /// Linear HDR intermediate texture format shared across all render-graph passes.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -148,7 +149,7 @@ struct CacheKey {
 /// Content-hashed cache of reflected and compiled WGSL render pipelines.
 #[derive(Default)]
 pub struct PipelineCache {
-    passes: HashMap<CacheKey, CompiledShaderPass>,
+    passes: HashMap<CacheKey, Arc<CompiledShaderPass>>,
 }
 
 impl PipelineCache {
@@ -160,6 +161,19 @@ impl PipelineCache {
         entry: Option<&str>,
         target_format: wgpu::TextureFormat,
     ) -> Result<&CompiledShaderPass> {
+        Ok(self
+            .shared(device, label, source, entry, target_format)?
+            .as_ref())
+    }
+
+    pub(crate) fn shared(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        entry: Option<&str>,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<&Arc<CompiledShaderPass>> {
         let hash = *blake3::hash(source.as_bytes()).as_bytes();
         let key = CacheKey {
             hash,
@@ -169,7 +183,7 @@ impl PipelineCache {
 
         if !self.passes.contains_key(&key) {
             let compiled = compile_shader_pass(device, label, source, entry, target_format)?;
-            self.passes.insert(key.clone(), compiled);
+            self.passes.insert(key.clone(), Arc::new(compiled));
         }
 
         Ok(&self.passes[&key])

@@ -783,6 +783,7 @@ class Scene:
     def to_ir(self, output: NodeRef | str) -> dict[str, Any]:
         out_id = output.id if isinstance(output, NodeRef) else str(output)
         return {
+            "schema_version": 1,
             "scene": {
                 "width": self.width,
                 "height": self.height,

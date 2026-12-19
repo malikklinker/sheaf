@@ -62,6 +62,24 @@ cargo run -p sheaf-cli -- init my_visual --template wave
 cargo run -p sheaf-cli -- watch my_visual/scene.sheaf --output out/preview.png
 ```
 
+## Rendering feedback scenes
+
+A fresh render starts with the feedback initializer or transparent black. For a still or partial export that matches sequential playback, add `--replay` to `render-frame`, `render-range`, or `export`. Sheaf renders frames from zero up to the requested start and discards their output. This can take time on long scenes. Scenes without reachable feedback skip the warm-up.
+
+```bash
+cargo run -p sheaf-cli -- render-frame examples/harmonic_explainer/scene.py \
+  --frame 120 --replay --output out/frame-120.png
+```
+
+Studio scrubbing resets feedback on nonsequential jumps. Replay uses the scene timeline and cannot reconstruct past microphone input or interactive overrides.
+
+## Studio edits and reloads
+
+- **S** saves the scene. Python and JSON files keep their original contents. The adjacent `.tracks.json` stores tracks, changed nodes and execution mode overrides.
+- **R** reloads a clean document. Shader, image, font and audio changes refresh assets while keeping edits and undo history.
+- If the source or sidecar changes externally while the document is dirty, Studio blocks saving over it. **Shift+S** writes a standalone `<scene>.local.json` beside the scene, preserving relative asset paths. Move an existing copy first. **Shift+R** discards local edits and reloads from disk.
+- If the source changes an overridden node, the loader reports a conflict. Back up the sidecar and reconcile the affected `node_overrides` entry. Removing just that entry accepts the source version of that node.
+
 ## Examples & Studio Showcase
 
 | Preview | Scene | Highlights |

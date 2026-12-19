@@ -27,14 +27,26 @@ Dependencies strictly flow downward:
 - **`sheaf-cli`**: Headless validation (`validate`), canonical formatting (`fmt`), inspection (`inspect`), project scaffolding (`init`), single/batch rendering (`render-frame`, `render-range`), file-watching (`watch`), hardware MP4 export (`export`), and GPU enumeration (`adapters`).
 - **`sheaf-studio`**: Native GPU compositor UI built on `anomalyco/rune`, sharing Rune's `wgpu::Device`/`Queue` via `Compositor` + `El::effect` for zero-copy viewports, live Naga-reflected parameter editing, upstream pass isolation, and sidecar `.layout` persistence.
 
-## 2. Pass-Based Render-Graph Lifecycle
+## 2. Scene and render lifecycle
 
-1. **Parse (`.sheaf` -> `Graph`)** — `sheaf_graph::dsl::parse_str` lexes and parses the SSA `.sheaf` pipeline into `SceneConfig`, typed `Node` definitions (`Shader`, `Composite`, `Text`, `Overlay`, `Feedback`), and animated `ParamExpr` expressions.
-2. **Validate & Plan (`Graph` -> `CompiledGraph`)** — `sheaf_graph::validate::compile` checks scene invariants and wire targets, walks upstream from the target node (`graph.output` or an inspected intermediate node) via 3-color DFS to detect cycles and prune unreachable nodes, and computes `last_use_pass` for each pass.
-3. **Reflect (`.wgsl` -> `ReflectedShader`)** — `sheaf_engine::reflect::reflect_wgsl` parses and validates WGSL with `naga`, extracting `@group`/`@binding` textures, samplers, and uniform structs (including exact WGSL byte offsets, struct `span`, and `// @default(...)` / `// @range(...)` comment metadata).
-4. **Execute (`CompiledGraph` -> `Rgba16Float` Pool -> `Rgba8UnormSrgb`)** — `sheaf_engine::executor::RenderEngine::render_frame` runs passes in topological order on one `wgpu::CommandEncoder`:
-   - Acquires an `Rgba16Float` target from `TexturePool` (aliasing textures across passes whose `last_use_pass` has expired).
-   - Evaluates animated parameters at the exact rational `Sample` timestamp and packs uniform bytes directly into the reflected byte offsets.
-   - Prepends a fullscreen-triangle vertex shader (`vs_fullscreen`) automatically for fragment-only shaders.
-   - Releases each upstream texture handle back to `TexturePool` immediately after its `last_use_pass`.
-   - Applies ACES filmic tonemapping to the final inspected/output texture into `Rgba8UnormSrgb`.
+1. **Load a document.** The engine loader accepts the DSL, JSON, or Python output. The Python SDK emits `schema_version: 1`. The loader accepts legacy unversioned JSON as v1 and rejects unknown versions. Studio retains the source node definitions separately from the edited graph. Generated scenes use optional `node_overrides` and `mode_override` fields in the existing track sidecar.
+2. **Compile the schedule.** `sheaf_graph::compile` validates references, cycles and tracks across the graph. It traverses same-frame dependencies from the requested target, then schedules each reachable feedback producer as another root. Temporal edges may form loops. `CompiledGraph::target_pass` identifies the image to present even when feedback producers execute later.
+3. **Prepare the device.** `RenderEngine::prepare` reads WGSL, resolves cached GPU pipelines, checks Naga bindings and records feedback sources. A `PreparedGraph` borrows the scene and asset directory. Studio uses `into_owned()` to keep a snapshot across redraws. PNG ranges and video exports borrow the input for the whole job.
+4. **Evaluate one sample.** `render_prepared` walks the schedule backward from the target and feedback sources. Each active switch selects one dependency from its timeline value or live override. Shared dependencies run once. Feedback producers keep advancing when hidden. The static schedule includes every branch for validation and conservative texture lifetimes.
+5. **Encode and present.** Active passes write linear HDR textures. Even skipped passes retire textures at their scheduled last use. The renderer retains the presentation target and feedback sources, copies history for the next frame, then tonemaps the target to sRGB. `replay_before` can rebuild history before an offline range.
+
+## 3. Studio invalidation
+
+| Event | Effect |
+| --- | --- |
+| Playhead, preview scale or live input | Redraw with the prepared snapshot |
+| Document edit, undo, redo or inspection target change | Rebuild the snapshot and reset history |
+| Watched asset change | Refresh reflection, invalidate file-backed caches and rebuild the snapshot |
+| External scene or sidecar change | Reload a clean document or protect pending edits and report a conflict |
+| GPU device replacement | Drop device-bound resources and prepare again |
+
+Studio and CLI watch share dependency discovery in `sheaf_engine::assets`. Polling compares modification times and lengths. Studio keeps the last observed stamps separate from the last accepted document version. Saving replaces each file through a same-directory rename. The DSL and its track sidecar are separate writes.
+
+## 4. Verification
+
+Run `cargo test --locked --workspace` with Python 3 and Typst available. For the software rendering check, build `sheaf-cli` and run `python3 tests/render_feedback.py target/debug/sheaf-cli` with Mesa OpenGL, FFmpeg and ffprobe installed. The test inspects a feedback-only target, compares sequential frames with replay and reset, and verifies the exported frame count.

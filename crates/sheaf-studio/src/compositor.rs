@@ -163,6 +163,8 @@ pub struct SheafCompositor {
     cached_bind_group: Option<wgpu::BindGroup>,
     cached_size: [u32; 2],
     last_revision: u64,
+    asset_revision: u64,
+    prepared: Option<(u64, sheaf_engine::PreparedGraph<'static>)>,
 }
 
 impl SheafCompositor {
@@ -174,6 +176,7 @@ impl SheafCompositor {
 impl Compositor<StudioState> for SheafCompositor {
     fn render(&mut self, f: &mut Frame<'_, StudioState>) {
         if self.device_key != Some(f.device_key()) {
+            self.prepared = None;
             self.device_key = Some(f.device_key());
             self.engine = Some(RenderEngine::new(f.device.clone(), f.queue.clone()));
             self.blit = Some(BlitGpu::new(f.device));
@@ -189,6 +192,11 @@ impl Compositor<StudioState> for SheafCompositor {
             let engine = self.engine.as_mut().expect("engine initialized");
             let blit = self.blit.as_ref().expect("blit initialized");
 
+            if self.asset_revision != state.asset_revision {
+                self.prepared = None;
+                engine.invalidate_assets();
+                self.asset_revision = state.asset_revision;
+            }
             engine.clear_switch_overrides();
             if state.graph.scene.mode == sheaf_graph::ExecutionMode::Stateful {
                 for (nid, ov) in &state.switch_overrides {
@@ -204,13 +212,25 @@ impl Compositor<StudioState> for SheafCompositor {
                 engine.clear_live_audio();
             }
 
-            match engine.render_frame_with_scale(
-                &state.graph,
-                &state.base_dir,
-                sample,
-                state.inspect_node.as_ref(),
-                state.preview_scale,
-            ) {
+            // Playback, live input and scale changes reuse the immutable snapshot.
+            let render = (|| -> anyhow::Result<_> {
+                if self
+                    .prepared
+                    .as_ref()
+                    .is_none_or(|(key, _)| *key != state.plan_revision)
+                {
+                    let plan = engine.prepare(
+                        &state.graph,
+                        &state.base_dir,
+                        state.inspect_node.as_ref(),
+                    )?;
+                    self.prepared = Some((state.plan_revision, plan.into_owned()));
+                    engine.reset_feedback();
+                }
+                let (_, plan) = self.prepared.as_ref().expect("preview prepared");
+                engine.render_prepared(plan, sample, state.preview_scale)
+            })();
+            match render {
                 Ok(res) => {
                     state.last_pool_stats = res.pool_stats;
                     state.last_pass_count = res.passes.len();
@@ -299,6 +319,7 @@ impl Compositor<StudioState> for SheafCompositor {
     }
 
     fn release_gpu(&mut self) {
+        self.prepared = None;
         self.engine = None;
         self.blit = None;
         self.cached_bind_group = None;
