@@ -5,7 +5,7 @@
 Run from the repository root with Python 3, Typst and FFmpeg on PATH.
 
 ```sh
-cargo run -p sheaf-studio -- examples/trefoil/scene.py --drawer curve --theme ink
+cargo run -p sheaf-studio -- examples/trefoil/scene.py --drawer curve --theme oled
 cargo run -p sheaf-cli -- export examples/trefoil/scene.py \
   --output out/trefoil.mp4 --encoder libx264 --quality 14
 ```

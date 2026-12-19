@@ -47,6 +47,7 @@ struct DesktopThemeColors {
 }
 
 const PRESET_ORDER: &[&str] = &[
+    "oled",
     "ink",
     "void-amethyst",
     "mono",
@@ -62,7 +63,7 @@ impl StudioTheme {
     pub fn load(choice: Option<&str>) -> Self {
         match choice.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("desktop") | Some("auto") => {
-                Self::from_desktop_json().unwrap_or_else(|| Self::preset("ink"))
+                Self::from_desktop_json().unwrap_or_else(|| Self::preset("oled"))
             }
             Some(slug) => Self::preset(slug),
         }
@@ -70,6 +71,19 @@ impl StudioTheme {
 
     pub fn preset(slug: &str) -> Self {
         match slug {
+            "oled" => Self {
+                slug: "oled".into(),
+                name: "OLED".into(),
+                bg: hex("#000000"),
+                surface: hex("#000000"),
+                elevated: hex("#101113"),
+                overlay: hex("#1b1e21"),
+                text: hex("#f1f4f6"),
+                subtext: hex("#b8bfc5"),
+                muted: hex("#929aa2"),
+                accent: hex("#94dce8"),
+                danger: hex("#ff8093"),
+            },
             "ink" => Self {
                 slug: "ink".into(),
                 name: "Ink".into(),

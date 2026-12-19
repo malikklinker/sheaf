@@ -15,11 +15,11 @@ use sheaf_graph::{
 use std::collections::{HashMap, HashSet};
 
 const TS_WORDMARK: TextStyle = TextStyle::new(17.0, 700.0);
-const TS_SECTION: TextStyle = TextStyle::new(11.0, 600.0);
-const TS_ROW: TextStyle = TextStyle::new(13.0, 550.0);
-const TS_LABEL: TextStyle = TextStyle::new(12.0, 500.0);
-const TS_BTN: TextStyle = TextStyle::new(11.5, 500.0);
-const TS_MONO: TextStyle = TextStyle::new(11.5, 500.0).mono();
+const TS_SECTION: TextStyle = TextStyle::new(11.5, 600.0);
+const TS_ROW: TextStyle = TextStyle::new(14.0, 500.0);
+const TS_LABEL: TextStyle = TextStyle::new(13.0, 500.0);
+const TS_BTN: TextStyle = TextStyle::new(12.5, 500.0);
+const TS_MONO: TextStyle = TextStyle::new(12.0, 400.0).mono();
 const TS_MICRO: TextStyle = TextStyle::new(11.0, 400.0).mono();
 
 const CURVE_VB_W: f32 = 840.0;
@@ -176,12 +176,17 @@ fn header_strip(s: &StudioState) -> El {
     };
     let mut mark = Shape::new().view_box(26., 26.);
     for i in 0..5 {
-        let x = i as f32 * 4.;
-        mark = mark.stroke(
-            [[3. + x, 23.], [8. + x * 0.6, 14.], [23. - x, 3.]],
-            1.55,
-            t.accent,
-        );
+        let offset = (i as f32 - 2.) * 4.5;
+        let points: Vec<_> = (0..=24)
+            .map(|step| {
+                let y = step as f32 / 24.;
+                [
+                    13. + offset * (y * std::f32::consts::PI).cos(),
+                    2. + y * 22.,
+                ]
+            })
+            .collect();
+        mark = mark.stroke(points, 1.45, t.text);
     }
     let mut bar = row()
         .key("header-strip")
@@ -259,7 +264,7 @@ fn header_strip(s: &StudioState) -> El {
                 el().key("mic-dev-btn")
                     .px(6.0)
                     .py(3.5)
-                    .radius(7.0)
+                    .radius(4.0)
                     .fill(t.elevated)
                     .hover_fill(t.hover_bg())
                     .on_press(|s: &mut StudioState| s.cycle_audio_input_device())
@@ -554,7 +559,7 @@ fn pass_graph_panel(s: &StudioState) -> El {
                     .w_full()
                     .px(8.0)
                     .py(5.0)
-                    .radius(7.0)
+                    .radius(4.0)
                     .center_y()
                     .justify_between()
                     .fill(if is_sel {
@@ -1756,7 +1761,7 @@ fn graph_editor_view(s: &StudioState) -> El {
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .radius(8.0)
+                .radius(4.0)
                 .fill(t.bg)
                 .border(1.0, t.hairline())
                 .scroll_xy()
@@ -2316,7 +2321,7 @@ fn curve_editor_view(s: &StudioState) -> El {
             el().key("fcurve-canvas")
                 .grow(1.0)
                 .h_full()
-                .radius(8.0)
+                .radius(4.0)
                 .fill(t.bg)
                 .border(1.0, t.hairline())
                 .on_drag(|s: &mut StudioState, d: &mut Drag, _| {
@@ -2366,7 +2371,7 @@ fn transport_bar(s: &StudioState) -> El {
     let play_btn = row()
         .key("btn-play")
         .size(34.0, 30.0)
-        .radius(6.0)
+        .radius(4.0)
         .items_center()
         .justify_center()
         .fill(t.accent)

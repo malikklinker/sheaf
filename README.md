@@ -1,6 +1,6 @@
 # Sheaf
 
-A pass-based WGSL render-graph compositor and mathematical visualization engine in Rust (`wgpu` + `naga`), with a native Obsidian-styled compositor UI (`sheaf-studio`), synchronized audio/FFT pipelines, cached Typst mathematics, and one-way Python procedural scripting (`python/sheaf.py`).
+A pass-based WGSL render-graph compositor and mathematical visualization engine in Rust (`wgpu` + `naga`), with a native compositor UI (`sheaf-studio`), synchronized audio/FFT pipelines, cached Typst mathematics, and one-way Python procedural scripting (`python/sheaf.py`).
 
 <p align="center">
   <img src="docs/previews/harmonic_explainer.png" alt="Harmonic Geometry Explainer — Audio-reactive FFT waves, Helmholtz eigenmodes, and RK4 Duffing Hamiltonian phase space with Typst equations" width="900">
@@ -15,7 +15,7 @@ Instead of compiling micro-nodes into generated shaders, every node in a Sheaf g
 - **Cached Typst Math & Kinetic Native Text** — Author crisp Typst equations (`scene.typst`) cached by `blake3` hash with feathered wipe reveals, alongside fast per-frame `fontdue` Unicode HUD templates (`{time}`, `{frame}`, `{track:.2}`) for real-time telemetry and VJ performance.
 - **One-Way Python Scripting + `.tracks.json` Sidecars ([`python/sheaf.py`](python/sheaf.py))** — Author RK4 ODE integrators, audio feature extractors, parametric curves, and graph-level conditionals (`scene.py -> IR`), while GUI edits persist cleanly in `<scene>.tracks.json` and `<scene>.layout`.
 - **Zero-Boilerplate Naga Reflection & Lifetime-Aliased `Rgba16Float` Pool** — `sheaf-engine` parses `.wgsl` files via `naga` for uniform byte offsets and `// @default(...)` / `// @range(...)` metadata; 3-color DFS `validate::compile` prunes dead passes, validates cross-frame `Feedback` + `Switch` lifetimes, and aliases transient GPU textures across non-overlapping `last_use_pass` ranges.
-- **Native Zero-Copy Studio (`sheaf-studio`)** — Built on `anomalyco/rune` in the Obsidian aesthetic, sharing Rune's `wgpu::Device`/`Queue` directly with `RenderEngine` for intermediate pass inspection (`--node`), interactive `Graph` DAG wire view (`--drawer graph` with active `Switch` highlighting & `Feedback` loops), `1×`/`½×` half-res preview scrubbing (`H` / `--scale 0.5`), Dopesheet with audio waveform peaks, GPU `Shape` F-Curve Editor, unified Shader/Typst/Text/Composite keyframing (`◆`), and undo/redo.
+- **Native Zero-Copy Studio (`sheaf-studio`)** — Built on `anomalyco/rune`, sharing Rune's `wgpu::Device`/`Queue` directly with `RenderEngine` for intermediate pass inspection (`--node`), interactive `Graph` DAG wire view (`--drawer graph` with active `Switch` highlighting & `Feedback` loops), `1×`/`½×` half-res preview scrubbing (`H` / `--scale 0.5`), Dopesheet with audio waveform peaks, GPU `Shape` F-Curve Editor, unified Shader/Typst/Text/Composite keyframing (`◆`), and undo/redo.
 - **Fast CLI & Video Export (`sheaf-cli`)** — Validates graphs on CPU, inspects animated signals (`signals`, `sample`, `audio-analyze`), renders stills/sequences, hot-watches edits, and streams ACES-tonemapped frames to FFmpeg (`h264_nvenc` or `libx264`, with automatic AAC mixdown).
 
 ## Workspace Structure
@@ -50,7 +50,7 @@ cargo run -p sheaf-cli -- render-frame examples/kerr_singularity/scene.py \
 cargo run -p sheaf-cli -- export examples/harmonic_explainer/scene.py \
   --encoder nvenc --quality 16 --output out/harmonic_explainer.mp4
 
-# Launch Obsidian Rune studio with interactive Pass Graph & optional half-res preview (`H`)
+# Launch Sheaf Studio with interactive Pass Graph & optional half-res preview (`H`)
 cargo run -p sheaf-studio -- examples/harmonic_explainer/scene.py --drawer graph
 cargo run -p sheaf-studio -- examples/kerr_singularity/scene.py --drawer graph --scale 0.5
 ```
@@ -82,7 +82,7 @@ Studio scrubbing resets feedback on nonsequential jumps. Replay uses the scene t
 
 ## Trefoil knot
 
-[Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio's **Ink** theme includes a waveform scrubber and track previews. Press **F** to focus on the canvas.
+[Open the portrait example](examples/trefoil/README.md) to explore a 12-second 3D knot, a Typst plate and a two-against-three score. Studio defaults to **OLED**, with black panels and pale cyan highlights. Use `--theme desktop` to follow the desktop palette or `--theme ink` for the earlier amber theme. Press **F** to focus on the canvas.
 
 ![Trefoil knot in Studio](docs/previews/trefoil-studio.png)
 
@@ -102,3 +102,5 @@ Also check [`examples/procedural_switch/`](examples/procedural_switch/scene.py) 
 ## Assets & License Notes
 
 Bundled Unicode math text rendering uses `assets/DejaVuSans.ttf`; see [`assets/DejaVuSans-LICENSE.txt`](assets/DejaVuSans-LICENSE.txt) for its license terms.
+
+Studio bundles IBM Plex Sans and IBM Plex Mono under the [SIL Open Font License](assets/plex/OFL.txt). The interface fonts do not affect rendered scenes.
